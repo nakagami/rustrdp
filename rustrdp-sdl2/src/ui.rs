@@ -250,6 +250,34 @@ impl RdpUI {
         Ok(())
     }
 
+    /// Zero only the given overlay rects (both back-buffer and GPU texture).
+    ///
+    /// Used when a partial H.264 frame arrives: stale UI patches that overlap
+    /// the refreshed video region must not linger on top of the new content,
+    /// while persistent patches elsewhere survive.  Mirrors grdpsdl2's
+    /// clearDirtyRects.
+    pub fn clear_overlay_rects(&mut self, rects: &[Rect]) -> Result<(), Box<dyn Error>> {
+        let scr_w = self.width as usize;
+        let scr_h = self.height as usize;
+        for r in rects {
+            let x = r.x().max(0) as usize;
+            let y = r.y().max(0) as usize;
+            let w = (r.width() as usize).min(scr_w.saturating_sub(x));
+            let h = (r.height() as usize).min(scr_h.saturating_sub(y));
+            if w == 0 || h == 0 {
+                continue;
+            }
+            for row in 0..h {
+                let start = ((y + row) * scr_w + x) * 4;
+                self.back_buf[start..start + w * 4].fill(0);
+            }
+            let zeros = vec![0u8; w * h * 4];
+            self.texture
+                .update(Some(Rect::new(x as i32, y as i32, w as u32, h as u32)), &zeros, w * 4)?;
+        }
+        Ok(())
+    }
+
     /// Composite bitmap tiles into the back-buffer and update dirty texture
     /// rects, but do **not** present. Call `present_composed` separately.
     pub fn compose_bitmaps(&mut self, bitmaps: &[Bitmap]) -> Result<bool, Box<dyn Error>> {
@@ -424,10 +452,16 @@ impl RdpUI {
         let src_bpp = match bitmap.bits_per_pixel {
             32 => 4usize,
             24 => 3usize,
-            16 => 2usize,
+            16 | 15 => 2usize,
             _ => return Ok(false),
         };
         let src_data = &bitmap.data;
+        // The source must hold a full width*height image; anything smaller
+        // indicates a corrupt/short decode and must not be uploaded (it would
+        // paint stale/zero rows partway through the patch).
+        if src_data.len() < bw.saturating_mul(bh).saturating_mul(src_bpp) {
+            return Ok(false);
+        }
 
         let mut patch_buf = vec![0u8; clip_w * clip_h * 4];
 
@@ -483,6 +517,8 @@ impl RdpUI {
                         patch_row[d + 3] = 255;
                     }
                 }
+                // 16-bit pixels are big-endian on the wire (matching grdp):
+                // RGB565 for 16 bpp, RGB555 for 15 bpp.
                 16 => {
                     let src_end = src_start + clip_w * 2;
                     if src_end > src_data.len() {
@@ -492,12 +528,38 @@ impl RdpUI {
                     for col in 0..clip_w {
                         let s = col * 2;
                         let d = col * 4;
-                        let v = u16::from_le_bytes([src_row[s], src_row[s + 1]]);
+                        let v = u16::from_be_bytes([src_row[s], src_row[s + 1]]);
                         let r5 = ((v >> 11) & 0x1f) as u8;
                         let g6 = ((v >> 5) & 0x3f) as u8;
                         let b5 = (v & 0x1f) as u8;
                         let b = (b5 << 3) | (b5 >> 2);
                         let g = (g6 << 2) | (g6 >> 4);
+                        let r = (r5 << 3) | (r5 >> 2);
+                        back_row[d] = b;
+                        back_row[d + 1] = g;
+                        back_row[d + 2] = r;
+                        back_row[d + 3] = 255;
+                        patch_row[d] = b;
+                        patch_row[d + 1] = g;
+                        patch_row[d + 2] = r;
+                        patch_row[d + 3] = 255;
+                    }
+                }
+                15 => {
+                    let src_end = src_start + clip_w * 2;
+                    if src_end > src_data.len() {
+                        return Ok(false);
+                    }
+                    let src_row = &src_data[src_start..src_end];
+                    for col in 0..clip_w {
+                        let s = col * 2;
+                        let d = col * 4;
+                        let v = u16::from_be_bytes([src_row[s], src_row[s + 1]]);
+                        let r5 = ((v >> 10) & 0x1f) as u8;
+                        let g5 = ((v >> 5) & 0x1f) as u8;
+                        let b5 = (v & 0x1f) as u8;
+                        let b = (b5 << 3) | (b5 >> 2);
+                        let g = (g5 << 3) | (g5 >> 2);
                         let r = (r5 << 3) | (r5 >> 2);
                         back_row[d] = b;
                         back_row[d + 1] = g;

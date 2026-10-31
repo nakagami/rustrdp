@@ -10,6 +10,7 @@ use sdl2::event::{Event, WindowEvent};
 use sdl2::keyboard::Keycode;
 use sdl2::mouse::Cursor;
 use sdl2::pixels::PixelFormatEnum;
+use sdl2::rect::Rect;
 use sdl2::surface::Surface;
 use std::collections::HashMap;
 use std::error::Error;
@@ -49,6 +50,43 @@ const MAX_RECONNECT_ATTEMPTS: u32 = 5;
 fn reconnect_backoff(attempt: u32) -> Duration {
     let ms = 100u64.saturating_mul(5u64.pow(attempt.saturating_sub(1).min(4)));
     Duration::from_millis(ms.min(30_000))
+}
+
+/// Clip a bitmap's destination rect to the screen.  Returns `None` when the
+/// patch falls entirely outside the visible area.
+fn clipped_dest_rect(bm: &Bitmap, scr_w: u16, scr_h: u16) -> Option<Rect> {
+    let x0 = bm.dest_left.max(0);
+    let y0 = bm.dest_top.max(0);
+    let x1 = (bm.dest_right + 1).min(scr_w as i32);
+    let y1 = (bm.dest_bottom + 1).min(scr_h as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some(Rect::new(x0, y0, (x1 - x0) as u32, (y1 - y0) as u32))
+}
+
+/// Bound the dirty-rect list: once it grows past the threshold, merge all
+/// entries into their bounding box.  Keeps memory flat during long
+/// bitmap-heavy sessions; clearing a slightly larger area is harmless.
+fn collapse_rects(rects: &mut Vec<Rect>) {
+    const COLLAPSE_THRESHOLD: usize = 512;
+    if rects.len() < COLLAPSE_THRESHOLD {
+        return;
+    }
+    let mut x0 = i32::MAX;
+    let mut y0 = i32::MAX;
+    let mut x1 = i32::MIN;
+    let mut y1 = i32::MIN;
+    for r in rects.iter() {
+        x0 = x0.min(r.x());
+        y0 = y0.min(r.y());
+        x1 = x1.max(r.x() + r.width() as i32);
+        y1 = y1.max(r.y() + r.height() as i32);
+    }
+    rects.clear();
+    if x1 > x0 && y1 > y0 {
+        rects.push(Rect::new(x0, y0, (x1 - x0) as u32, (y1 - y0) as u32));
+    }
 }
 
 /// Convert RDP pointer update data to a flat RGBA pixel buffer (top-down).
@@ -356,6 +394,15 @@ async fn run() -> Result<(), Box<dyn Error>> {
         let mut user_quit = false;
         let mut running = true;
 
+        // overlay_dirty_rects accumulates the rects painted onto the overlay
+        // texture (bitmap updates) that have not yet been superseded by video
+        // content.  When a full-screen H.264 frame arrives the whole overlay
+        // is wiped; when a partial frame arrives, only the rects intersecting
+        // the frame are zeroed, so stale patches never linger on top of new
+        // video content while persistent UI elsewhere survives.
+        // Mirrors grdpsdl2's overlayDirtyRects/clearDirtyRects.
+        let mut overlay_dirty_rects: Vec<Rect> = Vec::with_capacity(64);
+
         while running {
             // Step 1: process SDL input events.
             // IMPORTANT: never call .await inside poll_iter(). If we block on
@@ -568,6 +615,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         if let Err(e) = rdp_ui.resize(width, height) {
                             log::error!("Failed to resize UI: {}", e);
                         }
+                        // resize() zeroed the overlay back-buffer.
+                        overlay_dirty_rects.clear();
                     }
                     Ok(RdpEvent::Bitmap(bitmaps)) => {
                         last_server_activity = Some(Instant::now());
@@ -757,6 +806,39 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                 && frame.height >= session_height as u32;
                             if is_full_screen {
                                 let _ = rdp_ui.clear_overlay();
+                                overlay_dirty_rects.clear();
+                            } else {
+                                // Partial frame: wipe only the overlay patches
+                                // that overlap the refreshed video region so
+                                // they do not linger on top of the new content.
+                                let fw = (frame.width as i32)
+                                    .min(session_width as i32 - frame.screen_x)
+                                    .max(0);
+                                let fh = (frame.height as i32)
+                                    .min(session_height as i32 - frame.screen_y)
+                                    .max(0);
+                                if fw > 0 && fh > 0 && !overlay_dirty_rects.is_empty() {
+                                    let frect = Rect::new(
+                                        frame.screen_x,
+                                        frame.screen_y,
+                                        fw as u32,
+                                        fh as u32,
+                                    );
+                                    let mut kept: Vec<Rect> =
+                                        Vec::with_capacity(overlay_dirty_rects.len());
+                                    let mut clear: Vec<Rect> = Vec::new();
+                                    for r in overlay_dirty_rects.drain(..) {
+                                        if frect.has_intersection(r) {
+                                            clear.push(r);
+                                        } else {
+                                            kept.push(r);
+                                        }
+                                    }
+                                    overlay_dirty_rects = kept;
+                                    if let Err(e) = rdp_ui.clear_overlay_rects(&clear) {
+                                        log::error!("Failed to clear overlay rects: {}", e);
+                                    }
+                                }
                             }
                             if let Err(e) = rdp_ui.upload_nv12_frame(&frame) {
                                 log::error!("Failed to upload NV12 frame: {}", e);
@@ -774,6 +856,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     if let Err(e) = rdp_ui.compose_bitmaps(&pending_bitmaps) {
                         log::error!("Failed to compose bitmaps: {}", e);
                     }
+                    // Track painted overlay rects so a later partial video
+                    // frame can clear the ones it overlaps.
+                    overlay_dirty_rects.extend(
+                        pending_bitmaps
+                            .iter()
+                            .filter_map(|bm| clipped_dest_rect(bm, session_width, session_height)),
+                    );
+                    collapse_rects(&mut overlay_dirty_rects);
                 }
                 if let Err(e) = rdp_ui.present_composed() {
                     log::error!("Failed to present: {}", e);

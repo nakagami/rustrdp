@@ -1644,15 +1644,21 @@ impl RdpgfxHandler {
             Some(s) => s,
             None => return,
         };
+        if x < 0 || w <= 0 {
+            return;
+        }
         let stride = s.width as i32 * 4;
+        // Clip the copy width to the surface row: without this, a dest rect
+        // wider than the surface wraps into the next row's pixels.
+        let row_w = w.min(s.width as i32 - x);
         for row in 0..h {
             let dy = y + row;
-            if dy < 0 || dy >= s.height as i32 {
+            if dy < 0 || dy >= s.height as i32 || row_w <= 0 {
                 continue;
             }
             let src_off = (row * w * 4) as usize;
             let dst_off = (dy * stride + x * 4) as usize;
-            let n = (w * 4) as usize;
+            let n = (row_w * 4) as usize;
             if src_off + n <= src.len() && dst_off + n <= s.data.len() {
                 s.data[dst_off..dst_off + n].copy_from_slice(&src[src_off..src_off + n]);
             }
@@ -1789,14 +1795,17 @@ fn blit_avc_frame(
     let cropped = crop_bgra(pixels, fw, fh, ew, eh);
     if let Some(s) = surfaces.get_mut(&surf_id) {
         let stride = s.width as i32 * 4;
+        // Clip the copy width to the surface row: without this, a dest rect
+        // wider than the surface wraps into the next row's pixels.
+        let row_w = ew.min(s.width as i32 - dx);
         for row in 0..eh {
             let sy = dy + row;
-            if sy < 0 || sy >= s.height as i32 {
+            if sy < 0 || sy >= s.height as i32 || row_w <= 0 {
                 continue;
             }
             let src_off = (row * ew * 4) as usize;
             let dst_off = (sy * stride + dx * 4) as usize;
-            let n = (ew * 4) as usize;
+            let n = (row_w * 4) as usize;
             if src_off + n <= cropped.len() && dst_off + n <= s.data.len() {
                 s.data[dst_off..dst_off + n].copy_from_slice(&cropped[src_off..src_off + n]);
             }
@@ -1874,12 +1883,23 @@ fn blit_avc_regions(
         }
 
         let row_bytes = (rw * 4) as usize;
+        // The decoded buffer may be shorter than the advertised frame
+        // dimensions (corrupt/truncated decode).  Emitting such a region
+        // would paint zero-filled rows, so drop it entirely.
+        // (i64 arithmetic: (ry+rh-1)*frame_stride can overflow i32 for
+        // hostile frame dimensions.)
+        let last_row_end =
+            (ry + rh - 1) as i64 * frame_stride as i64 + rx as i64 * 4 + row_bytes as i64;
+        if last_row_end > pixels.len() as i64 {
+            log::debug!(
+                "[rdpgfx] dropping AVC region ({},{} {}x{}): decoded frame {}x{} too short ({} bytes)",
+                rx, ry, rw, rh, fw, fh, pixels.len()
+            );
+            continue;
+        }
         let mut region = vec![0u8; (rw * rh * 4) as usize];
         for row in 0..rh {
             let src_off = ((ry + row) * frame_stride + rx * 4) as usize;
-            if src_off + row_bytes > pixels.len() {
-                break;
-            }
 
             let dst_region_off = (row * rw * 4) as usize;
             region[dst_region_off..dst_region_off + row_bytes]

@@ -946,6 +946,14 @@ fn parse_bitmap_update(data: &[u8], pos: &mut usize) -> Vec<Bitmap> {
         let raw = &data[*pos..*pos + bitmap_len];
         *pos += bitmap_len;
 
+        if !matches!(bpp, 15 | 16 | 24 | 32) {
+            // 1/4/8 bpp indexed formats reference a palette this client does
+            // not negotiate (it advertises 24 bpp); skip the update instead
+            // of emitting undecodable data.
+            log::warn!("[bitmap] skipping bitmap with unsupported bit depth {}", bpp);
+            continue;
+        }
+
         let pixel_data = if flags & BITMAP_NO_PROCESSING != 0 {
             raw.to_vec()
         } else if flags & BITMAP_COMPRESSION != 0 {

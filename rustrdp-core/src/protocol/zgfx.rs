@@ -494,7 +494,9 @@ impl ZgfxContext {
     }
 
     fn output_match(&mut self, distance: usize, count: usize, out: &mut Vec<u8>) {
-        if distance == 0 || count == 0 {
+        // Reject distances beyond the history window: HISTORY_SIZE +
+        // history_idx - distance would underflow on malformed/hostile input.
+        if distance == 0 || distance > HISTORY_SIZE || count == 0 {
             return;
         }
         let base = out.len();
@@ -533,31 +535,42 @@ impl ZgfxContext {
         self.history_write(&out[base..base + count].to_vec());
     }
 
-    fn decode_match_count(&self, br: &mut BitReader) -> usize {
+    fn decode_match_count(&self, br: &mut BitReader) -> Option<usize> {
+        if br.bits_remaining < 1 {
+            return None;
+        }
         let bit = br.get_bit();
         br.bits_remaining = br.bits_remaining.saturating_sub(1);
         if bit == 0 {
-            return 3;
+            return Some(3);
         }
 
         let mut count: usize = 4;
         let mut extra: u8 = 2;
 
+        if br.bits_remaining < 1 {
+            return None;
+        }
         let mut bit = br.get_bit();
         br.bits_remaining = br.bits_remaining.saturating_sub(1);
         while bit == 1 {
             count <<= 1;
             extra += 1;
+            // extra caps the number of leading 1 bits; without it a truncated
+            // stream underflows bits_remaining and overflows count.
+            if extra >= 32 || br.bits_remaining < 1 {
+                return None;
+            }
             bit = br.get_bit();
             br.bits_remaining = br.bits_remaining.saturating_sub(1);
         }
 
         if br.bits_remaining < extra as u32 {
-            return count;
+            return None;
         }
         count += br.get_bits(extra) as usize;
         br.bits_remaining = br.bits_remaining.saturating_sub(extra as u32);
-        count
+        Some(count)
     }
 
     fn decompress_raw(&mut self, data: &[u8]) -> Vec<u8> {
@@ -595,8 +608,11 @@ impl ZgfxContext {
                 br.bits_remaining = br.bits_remaining.saturating_sub(e.value_bits as u32);
 
                 if distance != 0 {
-                    let count = self.decode_match_count(&mut br);
-                    self.output_match(distance, count, &mut out);
+                    // Match: copy from history
+                    match self.decode_match_count(&mut br) {
+                        Some(count) => self.output_match(distance, count, &mut out),
+                        None => break,
+                    }
                 } else {
                     // Raw unencoded block
                     if br.bits_remaining < 15 {
@@ -714,5 +730,47 @@ mod tests {
         let result = ctx.decompress(&input);
         assert_eq!(result[0], 0x13);
         assert_eq!(result[1], 0x00);
+    }
+
+    // A match distance beyond the history window must be rejected; adding
+    // HISTORY_SIZE only once would underflow the source index and panic.
+    #[test]
+    fn test_output_match_rejects_oversized_distance() {
+        let mut ctx = ZgfxContext::new();
+        let mut out = Vec::new();
+        ctx.output_match(HISTORY_SIZE + 1, 10, &mut out);
+        assert!(out.is_empty(), "expected no output for out-of-range distance");
+
+        // A distance exactly at the window size is valid (wraps to index 0).
+        ctx.history[0] = 0xAB;
+        ctx.output_match(HISTORY_SIZE, 1, &mut out);
+        assert_eq!(out, vec![0xAB]);
+    }
+
+    // Truncated streams must fail cleanly instead of underflowing
+    // bits_remaining and producing a huge bogus match count.
+    #[test]
+    fn test_decode_match_count_truncated() {
+        let ctx = ZgfxContext::new();
+
+        let mut br = BitReader {
+            data: &[],
+            byte_pos: 0,
+            bit_pos: 8,
+            bits_remaining: 0,
+        };
+        assert!(ctx.decode_match_count(&mut br).is_none());
+        assert_eq!(br.bits_remaining, 0, "bits_remaining underflowed");
+
+        // All-ones prefix bits: every leading 1 doubles the count; the reader
+        // must bail out once the bits run out instead of underflowing.
+        let data = [0xFFu8, 0xFF];
+        let mut br = BitReader {
+            data: &data,
+            byte_pos: 0,
+            bit_pos: 8,
+            bits_remaining: 16,
+        };
+        assert!(ctx.decode_match_count(&mut br).is_none());
     }
 }
