@@ -120,12 +120,4 @@ pub trait AvcDecoder {
     fn supports_nv12(&self) -> bool {
         false
     }
-
-    /// Returns `true` (and clears the flag) when the HW decoder (VideoToolbox)
-    /// has stalled irrecoverably and has been switched to software decoding
-    /// internally.  The caller (RdpgfxHandler) should prime the new SW decoder
-    /// with the last cached IDR and request a force-refresh from the server.
-    fn take_hw_stalled(&mut self) -> bool {
-        false
-    }
 }

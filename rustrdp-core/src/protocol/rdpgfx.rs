@@ -1,14 +1,14 @@
+use super::clearcodec::ClearCodecContext;
+use super::planar::decode_planar;
+use super::rfx::RfxDecoder;
+use super::rfx_progressive::RfxProgressiveDecoder;
+use crate::avc::NV12Frame;
 /// RDPGFX (MS-RDPEGFX) protocol handler.
 ///
 /// Receives raw RDPGFX payload bytes (already ZGFX-decompressed),
 /// dispatches PDU commands, and returns decoded bitmap tiles.
 use crate::bitmap::Bitmap;
-use crate::avc::NV12Frame;
 use crate::protocol::zgfx::ZgfxContext;
-use super::clearcodec::ClearCodecContext;
-use super::planar::decode_planar;
-use super::rfx::RfxDecoder;
-use super::rfx_progressive::RfxProgressiveDecoder;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 
@@ -129,21 +129,9 @@ pub struct RdpgfxHandler {
     /// (e.g. rdp-wasm, CLI tools that don't need video decode).
     avc_dec: Option<Box<dyn crate::avc::AvcDecoder>>,
     disable_avc444: bool,
-    /// Secondary AVC decoder for the AVC444 auxiliary chroma stream.
-    /// When present, LC=0 stream2 data is fed here (priming), and LC=2 frames
-    /// are decoded here and combined with the cached luma plane.
-    avc_dec2: Option<Box<dyn crate::avc::AvcDecoder>>,
     /// Cached luma plane from the most recent lc=0/1 AVC444 decode.
     /// Used by the LC=2 chroma-upgrade combine path.
     avc444_y_cache: Option<Avc444YCache>,
-    /// Last stream1 IDR NAL data seen.  Kept so that when VideoToolbox stalls
-    /// and the decoder falls back to FFmpeg SW decode, the new decoder can be
-    /// primed immediately without waiting for the server to send a fresh IDR.
-    last_stream1_idr: Vec<u8>,
-    /// Number of HW→SW soft resets performed since the last RESET_GRAPHICS.
-    soft_reset_count: usize,
-    /// True once the primary AVC decoder has been switched to SW fallback mode.
-    using_sw_fallback: bool,
     clear_ctx: ClearCodecContext,
     rfx_dec: RfxDecoder,
     rfx_prog_dec: RfxProgressiveDecoder,
@@ -159,34 +147,16 @@ impl RdpgfxHandler {
     ///
     /// Pass `Some(decoder)` when H.264/AVC decode support is desired.
     pub fn with_avc(avc_dec: Option<Box<dyn crate::avc::AvcDecoder>>) -> Self {
-        Self::with_avc_pair(avc_dec, None)
+        Self::with_avc_and_options(avc_dec, false)
     }
 
-    /// Create a handler with a primary and optional secondary AVC decoder.
-    ///
-    /// `avc_dec` handles the main H.264 stream.  `avc_dec2` handles the
-    /// AVC444 auxiliary chroma stream for LC=2 chroma-upgrade decoding.
-    /// When `avc_dec2` is `Some`, the handler also caches the luma (Y) plane
-    /// from each LC=0/1 decode so that LC=2 combine is possible.
-    pub fn with_avc_pair(
+    /// Create a handler with one AVC decoder for all AVC420/AVC444 substreams.
+    pub fn with_avc_and_options(
         avc_dec: Option<Box<dyn crate::avc::AvcDecoder>>,
-        avc_dec2: Option<Box<dyn crate::avc::AvcDecoder>>,
-    ) -> Self {
-        Self::with_avc_pair_and_options(avc_dec, avc_dec2, false)
-    }
-
-    /// Create a handler with optional AVC444 capability advertisement disabled.
-    pub fn with_avc_pair_and_options(
-        avc_dec: Option<Box<dyn crate::avc::AvcDecoder>>,
-        avc_dec2: Option<Box<dyn crate::avc::AvcDecoder>>,
         disable_avc444: bool,
     ) -> Self {
         if avc_dec.is_some() {
-            if avc_dec2.is_some() {
-                log::debug!("[rdpgfx] AVC decoder configured (primary + auxiliary for LC=2)");
-            } else {
-                log::debug!("[rdpgfx] AVC decoder configured");
-            }
+            log::debug!("[rdpgfx] AVC decoder configured");
         } else {
             log::debug!("[rdpgfx] no AVC decoder — H.264 frames will be skipped");
         }
@@ -200,11 +170,7 @@ impl RdpgfxHandler {
             pending_avc_regions_queue: VecDeque::new(),
             avc_dec,
             disable_avc444,
-            avc_dec2,
             avc444_y_cache: None,
-            last_stream1_idr: Vec::new(),
-            soft_reset_count: 0,
-            using_sw_fallback: false,
             clear_ctx: ClearCodecContext::new(),
             rfx_dec: RfxDecoder::new(),
             rfx_prog_dec: RfxProgressiveDecoder::new(),
@@ -218,7 +184,14 @@ impl RdpgfxHandler {
     pub fn process(
         &mut self,
         data: &[u8],
-    ) -> (Vec<Bitmap>, Vec<NV12Frame>, Vec<H264NalEvent>, Vec<Vec<u8>>, bool, Option<(u16, u16)>) {
+    ) -> (
+        Vec<Bitmap>,
+        Vec<NV12Frame>,
+        Vec<H264NalEvent>,
+        Vec<Vec<u8>>,
+        bool,
+        Option<(u16, u16)>,
+    ) {
         // ZGFX decompress
         let decompressed = self.zgfx.decompress(data);
         if decompressed.is_empty() {
@@ -229,7 +202,14 @@ impl RdpgfxHandler {
         let force_refresh = self.needs_force_refresh;
         self.needs_force_refresh = false;
         let reset_size = self.last_reset_size.take();
-        (bitmaps, nv12_frames, h264_nals, responses, force_refresh, reset_size)
+        (
+            bitmaps,
+            nv12_frames,
+            h264_nals,
+            responses,
+            force_refresh,
+            reset_size,
+        )
     }
 
     /// Called when the DVC channel was just created.
@@ -250,7 +230,7 @@ impl RdpgfxHandler {
             // If decoder_flushed is now set, clear the FIFO immediately
             // (no need to wait for the next decode() call).
             if dec.take_decoder_flushed() {
-                log::debug!(
+                log::trace!(
                     "[rdpgfx] signal_screen_refreshed: cleared FIFO (had {} entries)",
                     self.pending_avc_regions_queue.len()
                 );
@@ -262,7 +242,10 @@ impl RdpgfxHandler {
 
     // ── PDU dispatcher ─────────────────────────────────────────────────────────
 
-    fn dispatch_pdus(&mut self, data: &[u8]) -> (Vec<Bitmap>, Vec<NV12Frame>, Vec<H264NalEvent>, Vec<Vec<u8>>) {
+    fn dispatch_pdus(
+        &mut self,
+        data: &[u8],
+    ) -> (Vec<Bitmap>, Vec<NV12Frame>, Vec<H264NalEvent>, Vec<Vec<u8>>) {
         let mut bitmaps = Vec::new();
         let mut nv12_frames = Vec::new();
         let mut h264_nals = Vec::new();
@@ -283,7 +266,14 @@ impl RdpgfxHandler {
                 break;
             }
             let body = &data[offset + GFX_HEADER_SIZE..offset + pdu_len];
-            self.dispatch_one(cmd_id, body, &mut bitmaps, &mut nv12_frames, &mut h264_nals, &mut outgoing);
+            self.dispatch_one(
+                cmd_id,
+                body,
+                &mut bitmaps,
+                &mut nv12_frames,
+                &mut h264_nals,
+                &mut outgoing,
+            );
             offset += pdu_len;
         }
 
@@ -377,7 +367,7 @@ impl RdpgfxHandler {
             } else {
                 0
             };
-            log::debug!(
+            log::trace!(
                 "[rdpgfx] CAPS_CONFIRM version=0x{:08X} flags=0x{:08X}",
                 version,
                 flags
@@ -438,7 +428,7 @@ impl RdpgfxHandler {
         let id = u16::from_le_bytes([data[0], data[1]]);
         let ox = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
         let oy = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
-        log::debug!(
+        log::trace!(
             "[rdpgfx] MAP_SURFACE_SCALED id={} ox={} oy={} target={}x{}",
             id,
             ox,
@@ -484,25 +474,23 @@ impl RdpgfxHandler {
         }
         self.surfaces.clear();
         self.frames_decoded = 0;
-        self.last_stream1_idr.clear();
-        self.soft_reset_count = 0;
-        self.using_sw_fallback = false;
         self.clear_ctx.reset_cache();
         self.rfx_prog_dec.reset();
-        // Reset both AVC decoders so stale pipeline frames do not bleed
-        // into the new surface configuration.
+        // Reset the shared AVC decoder and its reference sequence.
         if let Some(dec) = &mut self.avc_dec {
             dec.reset();
-            log::debug!("[rdpgfx] RESET_GRAPHICS: primary AVC decoder reset");
-        }
-        if let Some(dec2) = &mut self.avc_dec2 {
-            dec2.reset();
-            log::debug!("[rdpgfx] RESET_GRAPHICS: auxiliary AVC decoder reset");
+            log::debug!("[rdpgfx] RESET_GRAPHICS: AVC decoder reset");
         }
         self.avc444_y_cache = None;
     }
 
-    fn on_wire_to_surface_1(&mut self, data: &[u8], bitmaps: &mut Vec<Bitmap>, nv12_frames: &mut Vec<NV12Frame>, h264_nals: &mut Vec<H264NalEvent>) {
+    fn on_wire_to_surface_1(
+        &mut self,
+        data: &[u8],
+        bitmaps: &mut Vec<Bitmap>,
+        nv12_frames: &mut Vec<NV12Frame>,
+        h264_nals: &mut Vec<H264NalEvent>,
+    ) {
         // MS-RDPEGFX §2.2.2.1: surfaceId(2)+codecId(2)+pixelFormat(1)+destRect(8)+bitmapDataLength(4) = 17 bytes
         if data.len() < 17 {
             return;
@@ -526,7 +514,7 @@ impl RdpgfxHandler {
             return;
         }
 
-        log::debug!(
+        log::trace!(
             "[rdpgfx] WTS1: surf={} codec=0x{:04X} {}x{} at ({},{}) data_len={}",
             surf_id,
             codec_id,
@@ -547,9 +535,15 @@ impl RdpgfxHandler {
 
         let abs_x = output_x as i32 + dest_left as i32;
         let abs_y = output_y as i32 + dest_top as i32;
-        log::debug!(
+        log::trace!(
             "[rdpgfx] WTS1: surf={} mapped={} codec=0x{:04X} abs=({},{}) eff={}x{}",
-            surf_id, mapped, codec_id, abs_x, abs_y, w, h
+            surf_id,
+            mapped,
+            codec_id,
+            abs_x,
+            abs_y,
+            w,
+            h
         );
 
         match codec_id {
@@ -561,9 +555,15 @@ impl RdpgfxHandler {
                 let pixels = bmp_data[..expected].to_vec();
                 self.blit_to_surface(surf_id, dest_left as i32, dest_top as i32, w, h, &pixels);
                 if mapped {
-                    log::debug!(
+                    log::trace!(
                         "[rdpgfx] emit WTS1 uncompressed surf={} rect=({},{} {}x{}) abs=({},{})",
-                        surf_id, dest_left, dest_top, w, h, abs_x, abs_y
+                        surf_id,
+                        dest_left,
+                        dest_top,
+                        w,
+                        h,
+                        abs_x,
+                        abs_y
                     );
                     bitmaps.push(make_bitmap(abs_x, abs_y, w, h, pixels));
                 }
@@ -630,7 +630,9 @@ impl RdpgfxHandler {
                         nv12.screen_y = abs_y;
                         nv12_frames.push(nv12);
                     }
-                } else if let Some((pixels, fw, fh, regions, force_regions)) = self.decode_avc420(bmp_data) {
+                } else if let Some((pixels, fw, fh, regions, force_regions)) =
+                    self.decode_avc420(bmp_data)
+                {
                     let (fw, fh) = (fw as i32, fh as i32);
                     let (ew, eh) = (fw.min(w), fh.min(h));
                     let mut discard = Vec::new();
@@ -669,7 +671,9 @@ impl RdpgfxHandler {
                         nv12.screen_y = abs_y;
                         nv12_frames.push(nv12);
                     }
-                } else if let Some((pixels, fw, fh, regions, force_regions)) = self.decode_avc444(bmp_data) {
+                } else if let Some((pixels, fw, fh, regions, force_regions)) =
+                    self.decode_avc444(bmp_data)
+                {
                     let (fw, fh) = (fw as i32, fh as i32);
                     let (ew, eh) = (fw.min(w), fh.min(h));
                     log::debug!("[rdpgfx] AVC444 decoded {}x{} → blit {}x{} regions={} at ({},{}) abs=({},{}) mapped={}",
@@ -711,7 +715,8 @@ impl RdpgfxHandler {
                 // directly would show stream1's packed chroma as raw YUV420, producing
                 // incorrect colours.  Always use the BGRA/combine path so that the
                 // proper chroma reconstruction is performed.
-                if let Some((pixels, fw, fh, regions, force_regions)) = self.decode_avc444(bmp_data) {
+                if let Some((pixels, fw, fh, regions, force_regions)) = self.decode_avc444(bmp_data)
+                {
                     let (fw, fh) = (fw as i32, fh as i32);
                     let (ew, eh) = (fw.min(w), fh.min(h));
                     log::debug!("[rdpgfx] AVC444v2 decoded {}x{} → blit {}x{} regions={} at ({},{}) abs=({},{}) mapped={}",
@@ -748,7 +753,7 @@ impl RdpgfxHandler {
                 }
             }
             _ => {
-                log::debug!(
+                log::trace!(
                     "[rdpgfx] WTS1: unsupported codec 0x{:04X} surf={} {}x{}",
                     codec_id,
                     surf_id,
@@ -759,7 +764,13 @@ impl RdpgfxHandler {
         }
     }
 
-    fn on_wire_to_surface_2(&mut self, data: &[u8], bitmaps: &mut Vec<Bitmap>, nv12_frames: &mut Vec<NV12Frame>, h264_nals: &mut Vec<H264NalEvent>) {
+    fn on_wire_to_surface_2(
+        &mut self,
+        data: &[u8],
+        bitmaps: &mut Vec<Bitmap>,
+        nv12_frames: &mut Vec<NV12Frame>,
+        h264_nals: &mut Vec<H264NalEvent>,
+    ) {
         // MS-RDPEGFX §2.2.2.2: surfaceId(2)+codecId(2)+codecCtxId(4)+pixelFormat(1)+bitmapDataLength(4) = 13 bytes
         if data.len() < 13 {
             return;
@@ -795,7 +806,13 @@ impl RdpgfxHandler {
 
         log::debug!(
             "[rdpgfx] WTS2: surf={} codec=0x{:04X} {}x{} mapped={} abs=({},{})",
-            surf_id, codec_id, w, h, mapped, abs_x, abs_y
+            surf_id,
+            codec_id,
+            w,
+            h,
+            mapped,
+            abs_x,
+            abs_y
         );
 
         match codec_id {
@@ -809,7 +826,11 @@ impl RdpgfxHandler {
                 if mapped {
                     log::debug!(
                         "[rdpgfx] emit WTS2 uncompressed surf={} rect=(0,0 {}x{}) abs=({},{})",
-                        surf_id, w, h, abs_x, abs_y
+                        surf_id,
+                        w,
+                        h,
+                        abs_x,
+                        abs_y
                     );
                     bitmaps.push(make_bitmap(abs_x, abs_y, w, h, pixels));
                 }
@@ -851,7 +872,9 @@ impl RdpgfxHandler {
                 if let Some(surf) = self.surfaces.get_mut(&surf_id) {
                     let sw = surf.width as usize;
                     let sh = surf.height as usize;
-                    let rects = self.rfx_prog_dec.decode(bmp_data, 0, 0, &mut surf.data, sw, sh);
+                    let rects = self
+                        .rfx_prog_dec
+                        .decode(bmp_data, 0, 0, &mut surf.data, sw, sh);
                     emit_tile_rects(surf, &rects, bitmaps);
                 }
             }
@@ -862,12 +885,18 @@ impl RdpgfxHandler {
                         nv12.screen_y = abs_y;
                         nv12_frames.push(nv12);
                     }
-                } else if let Some((pixels, fw, fh, regions, force_regions)) = self.decode_avc420(bmp_data) {
+                } else if let Some((pixels, fw, fh, regions, force_regions)) =
+                    self.decode_avc420(bmp_data)
+                {
                     let (fw, fh) = (fw as i32, fh as i32);
                     let (ew, eh) = (fw.min(w), fh.min(h));
                     log::debug!(
                         "[rdpgfx] WTS2 AVC420 decoded {}x{} → blit {}x{} mapped={}",
-                        fw, fh, ew, eh, mapped
+                        fw,
+                        fh,
+                        ew,
+                        eh,
+                        mapped
                     );
                     let mut discard = Vec::new();
                     let out = if mapped { bitmaps } else { &mut discard };
@@ -905,7 +934,9 @@ impl RdpgfxHandler {
                         nv12.screen_y = abs_y;
                         nv12_frames.push(nv12);
                     }
-                } else if let Some((pixels, fw, fh, regions, force_regions)) = self.decode_avc444(bmp_data) {
+                } else if let Some((pixels, fw, fh, regions, force_regions)) =
+                    self.decode_avc444(bmp_data)
+                {
                     let (fw, fh) = (fw as i32, fh as i32);
                     let (ew, eh) = (fw.min(w), fh.min(h));
                     log::debug!("[rdpgfx] WTS2 AVC444 decoded {}x{} → blit {}x{} regions={} abs=({},{}) mapped={}",
@@ -943,7 +974,8 @@ impl RdpgfxHandler {
             }
             CODEC_AVC444V2 => {
                 // AVC444v2 always uses the BGRA/combine path — same reason as WTS1.
-                if let Some((pixels, fw, fh, regions, force_regions)) = self.decode_avc444(bmp_data) {
+                if let Some((pixels, fw, fh, regions, force_regions)) = self.decode_avc444(bmp_data)
+                {
                     let (fw, fh) = (fw as i32, fh as i32);
                     let (ew, eh) = (fw.min(w), fh.min(h));
                     log::debug!("[rdpgfx] WTS2 AVC444v2 decoded {}x{} → blit {}x{} regions={} abs=({},{}) mapped={}",
@@ -1278,45 +1310,33 @@ impl RdpgfxHandler {
             dec.set_region_hint(&hints);
         }
 
-        // When the secondary decoder is present, use decode_i420 to also capture
-        // the luma plane for future LC=2 combines; otherwise use normal decode.
-        let result: Option<(Vec<u8>, u32, u32)> = if self.avc_dec2.is_some() {
-            if let Some(ref mut dec) = self.avc_dec {
-                // Cache IDR for SW fallback priming.
-                if is_h264_keyframe(&stream.h264_data) {
-                    self.last_stream1_idr.clear();
-                    self.last_stream1_idr.extend_from_slice(&stream.h264_data);
-                }
-                let r = dec.decode_i420(&stream.h264_data);
-                if dec.needs_keyframe() || dec.take_request_keyframe() {
-                    log::debug!("[rdpgfx] AVC decoder needs IDR — scheduling force refresh");
-                    self.needs_force_refresh = true;
-                }
-                if dec.take_hw_stalled() {
-                    self.on_hw_stall();
-                }
-                if let Some((bgra, w, h, i420)) = r {
-                    // Cache luma and chroma planes for LC=2 combine.
-                    self.avc444_y_cache = Some(Avc444YCache {
-                        y: i420.y,
-                        y_stride: i420.y_stride,
-                        u: i420.u,
-                        u_stride: i420.u_stride,
-                        v: i420.v,
-                        v_stride: i420.v_stride,
-                        width: i420.width,
-                        height: i420.height,
-                        full_range: i420.full_range,
-                    });
-                    Some((bgra, w, h))
-                } else {
-                    None
-                }
+        // AVC444 is one interleaved H.264 sequence. Both substreams must pass
+        // through this decoder in wire order so its DPB matches the encoder.
+        let result: Option<(Vec<u8>, u32, u32)> = if let Some(ref mut dec) = self.avc_dec {
+            let r = dec.decode_i420(&stream.h264_data);
+            if dec.needs_keyframe() || dec.take_request_keyframe() {
+                log::debug!("[rdpgfx] AVC decoder needs IDR — scheduling force refresh");
+                self.needs_force_refresh = true;
+            }
+            if let Some((bgra, w, h, i420)) = r {
+                // Cache luma and chroma planes for LC=2 combine.
+                self.avc444_y_cache = Some(Avc444YCache {
+                    y: i420.y,
+                    y_stride: i420.y_stride,
+                    u: i420.u,
+                    u_stride: i420.u_stride,
+                    v: i420.v,
+                    v_stride: i420.v_stride,
+                    width: i420.width,
+                    height: i420.height,
+                    full_range: i420.full_range,
+                });
+                Some((bgra, w, h))
             } else {
                 None
             }
         } else {
-            self.decode_h264(&stream.h264_data)
+            None
         };
 
         // Prime the auxiliary decoder with LC=0 stream2 data so that subsequent
@@ -1324,7 +1344,7 @@ impl RdpgfxHandler {
         if lc == 0 {
             if let Some(ref s2) = parsed.stream2 {
                 if !s2.h264_data.is_empty() {
-                    self.prime_aux_decoder(&s2.h264_data);
+                    self.decode_avc444_auxiliary(&s2.h264_data);
                 }
             }
         }
@@ -1406,12 +1426,14 @@ impl RdpgfxHandler {
         result.map(|(pixels, w, h)| (pixels, w, h, effective_regions, is_mismatch))
     }
 
-    /// Prime the auxiliary decoder with the LC=0 stream2 IDR data so future
-    /// LC=2 P-frames have a valid reference frame in the decoder's context.
-    fn prime_aux_decoder(&mut self, h264_data: &[u8]) {
-        if let Some(ref mut dec2) = self.avc_dec2 {
-            let _ = dec2.decode(h264_data);
-            log::trace!("[rdpgfx] primed aux decoder with LC=0 stream2 IDR ({} bytes)", h264_data.len());
+    /// Advance the shared decoder with an auxiliary subframe whose pixels are
+    /// not displayed yet. The reference-state update is required.
+    fn decode_avc444_auxiliary(&mut self, h264_data: &[u8]) {
+        if let Some(ref mut dec) = self.avc_dec {
+            let _ = dec.decode_i420(h264_data);
+            if dec.needs_keyframe() || dec.take_request_keyframe() {
+                self.needs_force_refresh = true;
+            }
         }
     }
 
@@ -1435,8 +1457,7 @@ impl RdpgfxHandler {
             aux_stream.h264_data.len(),
             aux_stream.regions.len()
         );
-        if self.avc_dec2.is_none() {
-            log::trace!("[rdpgfx] decode_avc444_lc2: no aux decoder, skipping");
+        if self.avc_dec.is_none() {
             return None;
         }
         if self.avc444_y_cache.is_none() {
@@ -1445,10 +1466,10 @@ impl RdpgfxHandler {
         }
 
         let regions = aux_stream.regions;
-        let i420_opt = if let Some(ref mut dec2) = self.avc_dec2 {
-            let r = dec2.decode_i420(&aux_stream.h264_data);
-            if dec2.needs_keyframe() || dec2.take_request_keyframe() {
-                log::debug!("[rdpgfx] aux AVC decoder needs IDR — will wait for next LC=0");
+        let i420_opt = if let Some(ref mut dec) = self.avc_dec {
+            let r = dec.decode_i420(&aux_stream.h264_data);
+            if dec.needs_keyframe() || dec.take_request_keyframe() {
+                self.needs_force_refresh = true;
             }
             r
         } else {
@@ -1463,18 +1484,8 @@ impl RdpgfxHandler {
         // Near-saturation (≥235) indicates DPB mismatch / aux decoder
         // corruption and produces a pink/magenta overlay instead.  Skip the
         // combine in both cases and wait for valid chroma data.
-        let stream2_is_idr = is_h264_keyframe(&aux_stream.h264_data);
         if is_aux_chroma_blank(&i420) {
             log::debug!("[rdpgfx] AVC444 LC=2 skipped (stream2 chroma invalid: near-zero or near-saturated)");
-            if !stream2_is_idr {
-                // P-frame with corrupt chroma: the aux decoder's DPB has
-                // diverged from the server's reference.  Reset it now so the
-                // corruption does not cascade into subsequent LC=2 frames.
-                // Recovery happens automatically on the next stream2 IDR
-                // delivered in an LC=0 packet.
-                log::debug!("[rdpgfx] aux decoder reset after P-frame blank chroma (DPB cascade prevention)");
-                self.avc_dec2 = None;
-            }
             return None;
         }
 
@@ -1514,15 +1525,13 @@ impl RdpgfxHandler {
     }
 
     fn avc_supports_nv12(&self) -> bool {
-        self.avc_dec.as_ref().map(|d| d.supports_nv12()).unwrap_or(false)
+        self.avc_dec
+            .as_ref()
+            .map(|d| d.supports_nv12())
+            .unwrap_or(false)
     }
 
     fn decode_h264_nv12(&mut self, h264_data: &[u8]) -> Option<NV12Frame> {
-        if is_h264_keyframe(h264_data) {
-            self.last_stream1_idr.clear();
-            self.last_stream1_idr.extend_from_slice(h264_data);
-        }
-
         if let Some(ref mut dec) = self.avc_dec {
             let result = dec.decode_nv12(h264_data);
             let _ = dec.take_decoder_flushed();
@@ -1532,9 +1541,6 @@ impl RdpgfxHandler {
                 log::debug!("[rdpgfx] AVC decoder needs IDR — scheduling force refresh");
                 self.needs_force_refresh = true;
             }
-            if dec.take_hw_stalled() {
-                self.on_hw_stall();
-            }
             return result;
         }
         None
@@ -1543,7 +1549,9 @@ impl RdpgfxHandler {
     fn decode_avc420_nv12(&mut self, data: &[u8]) -> Option<NV12Frame> {
         let stream = parse_avc420(data)?;
         if let Some(ref mut dec) = self.avc_dec {
-            let hints: Vec<(u16, u16, u16, u16)> = stream.regions.iter()
+            let hints: Vec<(u16, u16, u16, u16)> = stream
+                .regions
+                .iter()
                 .map(|r| (r.left, r.top, r.right, r.bottom))
                 .collect();
             dec.set_region_hint(&hints);
@@ -1553,63 +1561,23 @@ impl RdpgfxHandler {
 
     fn decode_avc444_nv12(&mut self, data: &[u8]) -> Option<NV12Frame> {
         let parsed = parse_avc444(data)?;
-        let stream = parsed.stream1?;
+        let stream = parsed.stream1.as_ref()?;
         if let Some(ref mut dec) = self.avc_dec {
-            let hints: Vec<(u16, u16, u16, u16)> = stream.regions.iter()
+            let hints: Vec<(u16, u16, u16, u16)> = stream
+                .regions
+                .iter()
                 .map(|r| (r.left, r.top, r.right, r.bottom))
                 .collect();
             dec.set_region_hint(&hints);
         }
-        self.decode_h264_nv12(&stream.h264_data)
-    }
-
-    /// Called when the primary AVC decoder has switched from VideoToolbox (HW)
-    /// to FFmpeg software decode after a permanent stall.
-    ///
-    /// Primes the new SW decoder with the last cached stream1 IDR so it can
-    /// decode subsequent P-frames immediately without waiting for the server to
-    /// send a fresh IDR (AVC444 servers typically only send an IDR at session
-    /// start).  Also requests a force-refresh so the server sends a new IDR to
-    /// clean up any transient artifacts from the stale prime.
-    ///
-    /// Matches grdp's `maybeNotifyDecoderBroken` HWStall soft-reset path
-    /// (plugin/rdpgfx/avc.go).
-    fn on_hw_stall(&mut self) {
-        self.soft_reset_count += 1;
-        self.using_sw_fallback = true;
-        log::debug!(
-            "[rdpgfx] HW→SW fallback (soft_reset={}): priming SW decoder with cached IDR",
-            self.soft_reset_count
-        );
-        // Clear the region FIFO: the decoder state was reset; stale FIFO
-        // entries would pair the primed IDR frame with wrong dirty rects.
-        self.pending_avc_regions_queue.clear();
-        // Prime the SW decoder with the last IDR so it can decode P-frames
-        // without waiting for a server-sent keyframe.
-        let idr = self.last_stream1_idr.clone();
-        if !idr.is_empty() {
-            if let Some(ref mut dec) = self.avc_dec {
-                log::debug!(
-                    "[rdpgfx] priming SW fallback decoder with cached IDR ({} bytes)",
-                    idr.len()
-                );
-                let _ = dec.decode(&idr);
-            }
-        } else {
-            log::debug!("[rdpgfx] no cached IDR to prime SW decoder — waiting for server IDR");
+        let result = self.decode_h264_nv12(&stream.h264_data);
+        if let Some(aux) = parsed.stream2.as_ref() {
+            self.decode_avc444_auxiliary(&aux.h264_data);
         }
-        // Request a fresh IDR from the server to heal any artifacts from the stale prime.
-        self.needs_force_refresh = true;
+        result
     }
 
     fn decode_h264(&mut self, h264_data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
-        // Cache IDR packets so the SW fallback decoder can be primed immediately
-        // after a VideoToolbox stall without waiting for a fresh server IDR.
-        if is_h264_keyframe(h264_data) {
-            self.last_stream1_idr.clear();
-            self.last_stream1_idr.extend_from_slice(h264_data);
-        }
-
         if let Some(ref mut dec) = self.avc_dec {
             let result = dec.decode(h264_data);
             // Check unconditionally: needs_keyframe() may stay true while
@@ -1622,9 +1590,6 @@ impl RdpgfxHandler {
             if dec.needs_keyframe() || dec.take_request_keyframe() {
                 log::debug!("[rdpgfx] AVC decoder needs IDR — scheduling force refresh");
                 self.needs_force_refresh = true;
-            }
-            if dec.take_hw_stalled() {
-                self.on_hw_stall();
             }
             log::trace!(
                 "[rdpgfx] AVC decode {} bytes → {}",
@@ -1758,7 +1723,11 @@ fn blit_avc_frame(
     let use_regions = should_use_avc_regions(regions, ew, eh);
     let region_area = avc_regions_area(regions);
     let frame_area = ew.saturating_mul(eh);
-    let coverage_pct = if frame_area > 0 { region_area * 100 / frame_area } else { 0 };
+    let coverage_pct = if frame_area > 0 {
+        region_area * 100 / frame_area
+    } else {
+        0
+    };
     log::debug!(
         "[rdpgfx] blit_avc_frame surf={} frame={}x{} eff={}x{} abs=({},{}) regions={} region_area={} frame_area={} coverage={}% use_regions={} force_regions={} bounds={:?}",
         surf_id, fw, fh, ew, eh, ax, ay,
@@ -1855,7 +1824,11 @@ fn blit_avc_regions(
     // Log how much of the surface the regions cover
     let surf_area = (s.width as i32).saturating_mul(s.height as i32);
     let reg_area = avc_regions_area(regions);
-    let reg_cov_pct = if surf_area > 0 { reg_area * 100 / surf_area } else { 0 };
+    let reg_cov_pct = if surf_area > 0 {
+        reg_area * 100 / surf_area
+    } else {
+        0
+    };
     log::debug!(
         "[rdpgfx] blit_avc_regions surf={} surface={}x{} frame={}x{} eff={}x{} abs=({},{}) regions={} region_area={} surf_area={} surf_coverage={}% bounds={:?}",
         surf_id, s.width, s.height, fw, fh, ew, eh, ax, ay,
@@ -2068,8 +2041,16 @@ fn parse_avc444(data: &[u8]) -> Option<ParsedAvc444> {
                 avc_regions_bounds(&s1.regions)
             );
             // Parse stream2 if present (may be empty when no aux data)
-            let s2 = if !aux_data.is_empty() { parse_avc420(aux_data) } else { None };
-            Some(ParsedAvc444 { stream1: Some(s1), stream2: s2, lc })
+            let s2 = if !aux_data.is_empty() {
+                parse_avc420(aux_data)
+            } else {
+                None
+            };
+            Some(ParsedAvc444 {
+                stream1: Some(s1),
+                stream2: s2,
+                lc,
+            })
         }
         1 => {
             // lc=1: Main stream only.  cb_stream1==0 means "all of rest" (grdp behaviour).
@@ -2086,7 +2067,11 @@ fn parse_avc444(data: &[u8]) -> Option<ParsedAvc444> {
                 s.h264_data.len(),
                 avc_regions_bounds(&s.regions)
             );
-            Some(ParsedAvc444 { stream1: Some(s), stream2: None, lc })
+            Some(ParsedAvc444 {
+                stream1: Some(s),
+                stream2: None,
+                lc,
+            })
         }
         2 => {
             // lc=2: Auxiliary chroma-upgrade frame only (P-frame in aux stream).
@@ -2103,7 +2088,11 @@ fn parse_avc444(data: &[u8]) -> Option<ParsedAvc444> {
                 cb_stream1
             );
             let s2 = parse_avc420(aux_data)?;
-            Some(ParsedAvc444 { stream1: None, stream2: Some(s2), lc })
+            Some(ParsedAvc444 {
+                stream1: None,
+                stream2: Some(s2),
+                lc,
+            })
         }
         _ => {
             eprintln!("[rdpgfx] parse_avc444: unknown lc={} → None", lc);
@@ -2135,7 +2124,7 @@ fn is_aux_chroma_blank(i420: &crate::avc::I420Frame) -> bool {
     }
     let stride = i420.y_stride;
     let half_w = w / 2;
-    const LO: u8 = 20;  // below this: near-zero (uninitialised)
+    const LO: u8 = 20; // below this: near-zero (uninitialised)
     const HI: u8 = 235; // at or above this: near-saturated (corrupted DPB)
     let (mut near_zero, mut near_sat, mut total) = (0usize, 0usize, 0usize);
     for i in 0..6usize {
@@ -2146,14 +2135,20 @@ fn is_aux_chroma_blank(i420: &crate::avc::I420Frame) -> bool {
         }
         if let Some(&v) = i420.y.get(row * stride + col) {
             total += 1;
-            if v < LO { near_zero += 1; }
-            else if v >= HI { near_sat += 1; }
+            if v < LO {
+                near_zero += 1;
+            } else if v >= HI {
+                near_sat += 1;
+            }
         }
         if half_w + col < w {
             if let Some(&v2) = i420.y.get(row * stride + half_w + col) {
                 total += 1;
-                if v2 < LO { near_zero += 1; }
-                else if v2 >= HI { near_sat += 1; }
+                if v2 < LO {
+                    near_zero += 1;
+                } else if v2 >= HI {
+                    near_sat += 1;
+                }
             }
         }
     }
@@ -2193,9 +2188,9 @@ fn is_aux_chroma_blank(i420: &crate::avc::I420Frame) -> bool {
 fn combine_avc444v2_bgra(
     y: &[u8],
     y_stride: usize,
-    cached_u: &[u8],  // Cb from stream1, half-res
+    cached_u: &[u8], // Cb from stream1, half-res
     cached_u_stride: usize,
-    cached_v: &[u8],  // Cr from stream1, half-res
+    cached_v: &[u8], // Cr from stream1, half-res
     cached_v_stride: usize,
     aux: &crate::avc::I420Frame, // decoded stream2
     width: u32,
@@ -2224,8 +2219,14 @@ fn combine_avc444v2_bgra(
                 // Even column, even row: B2/B3 from stream1 cached chroma.
                 let uv_col = col >> 1;
                 (
-                    cached_u.get(uv_row * cached_u_stride + uv_col).copied().unwrap_or(128),
-                    cached_v.get(uv_row * cached_v_stride + uv_col).copied().unwrap_or(128),
+                    cached_u
+                        .get(uv_row * cached_u_stride + uv_col)
+                        .copied()
+                        .unwrap_or(128),
+                    cached_v
+                        .get(uv_row * cached_v_stride + uv_col)
+                        .copied()
+                        .unwrap_or(128),
                 )
             } else {
                 // Even column, odd row.
@@ -2234,13 +2235,19 @@ fn combine_avc444v2_bgra(
                     // col % 4 == 0: B6/B7 from aux U plane.
                     (
                         aux.u.get(uv_row * aux.u_stride + k).copied().unwrap_or(128),
-                        aux.u.get(uv_row * aux.u_stride + quarter_w + k).copied().unwrap_or(128),
+                        aux.u
+                            .get(uv_row * aux.u_stride + quarter_w + k)
+                            .copied()
+                            .unwrap_or(128),
                     )
                 } else {
                     // col % 4 == 2: B8/B9 from aux V plane.
                     (
                         aux.v.get(uv_row * aux.v_stride + k).copied().unwrap_or(128),
-                        aux.v.get(uv_row * aux.v_stride + quarter_w + k).copied().unwrap_or(128),
+                        aux.v
+                            .get(uv_row * aux.v_stride + quarter_w + k)
+                            .copied()
+                            .unwrap_or(128),
                     )
                 }
             };
@@ -2264,7 +2271,7 @@ fn combine_avc444v2_bgra(
             };
 
             let dst = (row * w + col) * 4;
-            out[dst]     = b.clamp(0, 255) as u8;
+            out[dst] = b.clamp(0, 255) as u8;
             out[dst + 1] = g.clamp(0, 255) as u8;
             out[dst + 2] = r.clamp(0, 255) as u8;
             out[dst + 3] = 255;
@@ -2494,11 +2501,20 @@ fn build_cache_import_reply() -> Vec<u8> {
 fn is_h264_keyframe(data: &[u8]) -> bool {
     let mut i = 0;
     while i < data.len() {
-        if i + 4 < data.len() && data[i] == 0 && data[i+1] == 0 && data[i+2] == 0 && data[i+3] == 1 {
-            if data[i+4] & 0x1F == 5 { return true; }
+        if i + 4 < data.len()
+            && data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
+            if data[i + 4] & 0x1F == 5 {
+                return true;
+            }
             i += 4;
-        } else if i + 3 < data.len() && data[i] == 0 && data[i+1] == 0 && data[i+2] == 1 {
-            if data[i+3] & 0x1F == 5 { return true; }
+        } else if i + 3 < data.len() && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            if data[i + 3] & 0x1F == 5 {
+                return true;
+            }
             i += 3;
         } else {
             i += 1;

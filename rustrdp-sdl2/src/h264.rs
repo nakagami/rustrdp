@@ -25,14 +25,7 @@ use std::sync::OnceLock;
 /// VideoToolbox typically needs 4-6 input frames before producing its first
 /// output frame (pipeline fill latency).  A threshold of 10 prevents false
 /// stall detection during normal VT startup or after an IDR.
-const EAGAIN_FLUSH_THRESHOLD: usize = 10;
-
-/// After this many consecutive EAGAINs, VideoToolbox is considered permanently
-/// stalled and the decoder is switched to FFmpeg software decode.  At ~8 VT
-/// packets per second this is roughly 7–8 seconds, matching grdp's
-/// `avcHWReadyFreezeThreshold` (7 s).  The `hw_stalled` flag is set so that
-/// the caller (RdpgfxHandler) can prime the new SW decoder with the cached IDR.
-const STALL_SW_FALLBACK_THRESHOLD: usize = 60;
+const EAGAIN_KEYFRAME_THRESHOLD: usize = 10;
 
 /// Maximum number of non-IDR packets to drop while waiting for a keyframe
 /// after a real decoder reset/flush.  Matches grdp's keyframeWaitLimit.
@@ -86,16 +79,11 @@ fn init_ffmpeg() -> Result<(), ffmpeg::Error> {
     .clone()
 }
 
-/// Returns true if the H.264 bitstream contains a NAL unit that requires
-/// flushing the decoder's DPB before submission:
-///   - NAL type 5: IDR slice (full-screen refresh, resets reference frames)
-///   - NAL type 7: SPS (encoding-parameter change may increase DPB size)
-///
-/// Both cases cause FFmpeg to reinitialise its internal decoder state.  If we
-/// don't flush first, the new frames pile up in the DPB alongside buffered
-/// old frames, causing a growing region-FIFO offset that maps each decoded
-/// frame to the wrong dirty rect.
-fn packet_needs_decoder_flush(data: &[u8]) -> bool {
+/// Returns true when an Annex-B packet starts a new reference sequence.
+/// FFmpeg handles IDR/SPS state transitions itself. AVC444 requires the same
+/// decoder state across main and auxiliary subframes, so manually flushing here
+/// would destroy the encoder's reference chain.
+fn packet_has_keyframe(data: &[u8]) -> bool {
     #[allow(unused_mut)] // mut is needed only in debug builds (cfg(debug_assertions) branch)
     let mut found = false;
     let mut i = 0usize;
@@ -115,7 +103,7 @@ fn packet_needs_decoder_flush(data: &[u8]) -> bool {
             if nal_type <= 12 {
                 log::trace!("[h264] packet NAL type={} at offset {}", nal_type, i);
             }
-            // IDR (5) or SPS (7) — both require a DPB flush.
+            // IDR (5) or SPS (7) marks a usable keyframe boundary.
             if nal_type == 5 || nal_type == 7 {
                 // Don't break — log all leading NAL types in debug mode.
                 #[cfg(not(debug_assertions))]
@@ -245,12 +233,8 @@ fn frame_to_bgra_direct(decoded: &VideoFrame, regions: &[(u16, u16, u16, u16)]) 
                     let dst_row = &mut out[row * width * 4..];
                     for col in 0..width {
                         let uv_off = (col / 2) * 2;
-                        let px = bt709_bgra(
-                            y_row[col],
-                            uv_row[uv_off],
-                            uv_row[uv_off + 1],
-                            full_range,
-                        );
+                        let px =
+                            bt709_bgra(y_row[col], uv_row[uv_off], uv_row[uv_off + 1], full_range);
                         let off = col * 4;
                         dst_row[off..off + 4].copy_from_slice(&px);
                     }
@@ -270,17 +254,41 @@ fn sample_yuv_center(frame: &VideoFrame) -> (u8, u8, u8) {
     let cy = frame.height() as usize / 2;
     match frame.format() {
         Pixel::YUV420P | Pixel::YUVJ420P => {
-            let y = frame.data(0).get(cy * frame.stride(0) + cx).copied().unwrap_or(0);
-            let u = frame.data(1).get((cy / 2) * frame.stride(1) + cx / 2).copied().unwrap_or(128);
-            let v = frame.data(2).get((cy / 2) * frame.stride(2) + cx / 2).copied().unwrap_or(128);
+            let y = frame
+                .data(0)
+                .get(cy * frame.stride(0) + cx)
+                .copied()
+                .unwrap_or(0);
+            let u = frame
+                .data(1)
+                .get((cy / 2) * frame.stride(1) + cx / 2)
+                .copied()
+                .unwrap_or(128);
+            let v = frame
+                .data(2)
+                .get((cy / 2) * frame.stride(2) + cx / 2)
+                .copied()
+                .unwrap_or(128);
             (y, u, v)
         }
         Pixel::NV12 => {
-            let y = frame.data(0).get(cy * frame.stride(0) + cx).copied().unwrap_or(0);
+            let y = frame
+                .data(0)
+                .get(cy * frame.stride(0) + cx)
+                .copied()
+                .unwrap_or(0);
             let uvx = (cx / 2) * 2;
             let uvy = cy / 2;
-            let u = frame.data(1).get(uvy * frame.stride(1) + uvx).copied().unwrap_or(128);
-            let v = frame.data(1).get(uvy * frame.stride(1) + uvx + 1).copied().unwrap_or(128);
+            let u = frame
+                .data(1)
+                .get(uvy * frame.stride(1) + uvx)
+                .copied()
+                .unwrap_or(128);
+            let v = frame
+                .data(1)
+                .get(uvy * frame.stride(1) + uvx + 1)
+                .copied()
+                .unwrap_or(128);
             (y, u, v)
         }
         _ => (0, 128, 128),
@@ -317,15 +325,10 @@ pub struct H264Decoder {
     /// but the decoder has not been flushed and must keep receiving P-frames.
     request_keyframe: bool,
     /// Consecutive decode() calls that produced no frame (both early_frame and
-    /// post_frame returned None).  When this exceeds EAGAIN_FLUSH_THRESHOLD for
-    /// the HW (VT) path, the decoder is flushed and a keyframe is requested so
-    /// the display recovers from a VT backpressure stall.
+    /// post_frame returned None).  When this exceeds
+    /// EAGAIN_KEYFRAME_THRESHOLD, an IDR is requested without disturbing the
+    /// hardware decoder reference state.
     consecutive_eagain: usize,
-    /// Set when consecutive_eagain reaches STALL_SW_FALLBACK_THRESHOLD: the
-    /// VideoToolbox session has stalled irrecoverably and the decoder has been
-    /// recreated in software (FFmpeg) mode.  Callers should prime the new SW
-    /// decoder with the last cached IDR and request a force-refresh.
-    hw_stalled: bool,
     /// True after decoder creation / flush.  When set, decoded frames are
     /// sampled at the centre pixel and dropped if the chroma is zero (U=0 AND
     /// V=0).  VideoToolbox sometimes returns an uninitialised (all-zero)
@@ -358,7 +361,6 @@ impl H264Decoder {
             keyframe_wait_count: 0,
             request_keyframe: false,
             consecutive_eagain: 0,
-            hw_stalled: false,
             hw_needs_zero_check: true,
         })
     }
@@ -412,7 +414,10 @@ impl H264Decoder {
                 // reference only the immediately preceding frame, so capping at 1 is
                 // safe.  VT has its own zero-latency output and does not need this.
                 (*ctx).refs = 1;
-                eprintln!("[h264] VideoToolbox not available (ret={}), using SW decode", ret);
+                eprintln!(
+                    "[h264] VideoToolbox not available (ret={}), using SW decode",
+                    ret
+                );
             }
         }
         let decoder = context.decoder().open_as(codec)?.video()?;
@@ -436,58 +441,12 @@ impl H264Decoder {
                 self.keyframe_wait_count = 0;
                 self.request_keyframe = false;
                 self.consecutive_eagain = 0;
-                self.hw_stalled = false;
                 self.hw_needs_zero_check = hw; // VT needs zero-check; SW does not
             }
             Err(e) => {
                 log::warn!("[h264] failed to recreate ffmpeg decoder: {}", e);
             }
         }
-    }
-
-    /// Recreate the decoder in software-only mode (no VideoToolbox).
-    /// Called after a VT stall exceeds STALL_SW_FALLBACK_THRESHOLD.
-    /// Sets `hw_stalled = true` so the caller can prime the new decoder
-    /// with the last cached IDR and request a force-refresh from the server.
-    fn recreate_as_sw(&mut self) {
-        match Self::create_sw_decoder() {
-            Ok(d) => {
-                log::debug!("[h264] VT permanently stalled — switching to FFmpeg SW decode");
-                self.decoder = d;
-                self.use_hw = false;
-                self.scaler = None;
-                self.scaler_src_format = Pixel::None;
-                self.scaler_width = 0;
-                self.scaler_height = 0;
-                self.decoder_flushed = true;
-                self.full_blit = true;
-                self.needs_keyframe = true;
-                self.keyframe_wait_count = 0;
-                self.request_keyframe = false;
-                self.consecutive_eagain = 0;
-                self.hw_stalled = true;
-                self.hw_needs_zero_check = false; // SW decode does not produce zero IOSurfaces
-            }
-            Err(e) => {
-                log::warn!("[h264] failed to create SW fallback decoder: {}", e);
-            }
-        }
-    }
-
-    /// Create a software-only FFmpeg H.264 decoder (no VideoToolbox).
-    fn create_sw_decoder() -> Result<ffmpeg::codec::decoder::Video, ffmpeg::Error> {
-        let codec = codec::decoder::find(codec::Id::H264).ok_or(ffmpeg::Error::DecoderNotFound)?;
-        let mut context = codec::context::Context::new_with_codec(codec);
-        context.set_threading(threading::Config::count(1));
-        unsafe {
-            let ctx = context.as_mut_ptr();
-            (*ctx).flags |= ffi::AV_CODEC_FLAG_LOW_DELAY as i32;
-            (*ctx).flags2 |= ffi::AV_CODEC_FLAG2_FAST as i32;
-            // Limit DPB to 1 reference frame for low-latency SW decode.
-            (*ctx).refs = 1;
-        }
-        let decoder = context.decoder().open_as(codec)?.video()?;
-        Ok(decoder)
     }
 
     fn ensure_scaler(&mut self, decoded: &VideoFrame) -> Result<(), ffmpeg::Error> {
@@ -580,10 +539,7 @@ impl H264Decoder {
                                 0,
                             );
                             if ret < 0 {
-                                log::warn!(
-                                    "[h264] av_hwframe_transfer_data failed: {}",
-                                    ret
-                                );
+                                log::warn!("[h264] av_hwframe_transfer_data failed: {}", ret);
                                 self.recreate_decoder();
                                 return latest;
                             }
@@ -626,7 +582,9 @@ impl H264Decoder {
                 if u == 0 && v == 0 {
                     log::debug!(
                         "[h264] dropped zero-UV VT frame (uninitialised IOSurface, Y={} U={} V={})",
-                        _y, u, v
+                        _y,
+                        u,
+                        v
                     );
                     return None; // keep hw_needs_zero_check=true for next frame
                 }
@@ -634,7 +592,9 @@ impl H264Decoder {
                 self.hw_needs_zero_check = false;
                 log::debug!(
                     "[h264] first valid VT frame (Y={} U={} V={}), zero-check cleared",
-                    _y, u, v
+                    _y,
+                    u,
+                    v
                 );
             }
         }
@@ -704,11 +664,19 @@ fn extract_nv12_planes(frame: &VideoFrame) -> Option<(Vec<u8>, Vec<u8>, usize, u
     if y_data.len() < y_size || uv_data.len() < uv_size {
         log::warn!(
             "[h264] NV12 frame data too small: y={}/{} uv={}/{}",
-            y_data.len(), y_size, uv_data.len(), uv_size
+            y_data.len(),
+            y_size,
+            uv_data.len(),
+            uv_size
         );
         return None;
     }
-    Some((y_data[..y_size].to_vec(), uv_data[..uv_size].to_vec(), y_stride, uv_stride))
+    Some((
+        y_data[..y_size].to_vec(),
+        uv_data[..uv_size].to_vec(),
+        y_stride,
+        uv_stride,
+    ))
 }
 
 /// Extract I420 (planar YUV) from a decoded video frame.
@@ -807,27 +775,11 @@ impl AvcDecoder for H264Decoder {
     /// available, or `None` when the decoder needs more data.
     fn decode(&mut self, data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
         self.drain_count = 0;
-        let needs_flush = packet_needs_decoder_flush(data);
-
-        // On IDR or SPS: flush the decoder's DPB before sending the packet.
-        // The DPB holds buffered P-frames; if we let them drain lazily, the
-        // new keyframe's decoded output gets paired with stale FIFO entries —
-        // blitting the new content into a tiny dirty rect from several packets
-        // ago and leaving the rest of the screen frozen.
-        //
-        // avcodec_flush_buffers() discards buffered frames immediately.
-        // The decoder_flushed flag tells rdpgfx to clear and reset the region
-        // FIFO, so the keyframe starts with a clean pairing.
-        // Reset the consecutive-EAGAIN counter whenever we have a keyframe
-        // packet (the decoder is either flushed here or will be on the next IDR
-        // boundary, so a stale backpressure count is no longer meaningful).
-        if needs_flush {
+        let has_keyframe = packet_has_keyframe(data);
+        if has_keyframe {
             self.consecutive_eagain = 0;
             self.keyframe_wait_count = 0;
             self.request_keyframe = false;
-            self.decoder.flush(); // avcodec_flush_buffers
-            self.decoder_flushed = true;
-            log::debug!("[h264] DPB flush triggered before IDR/SPS packet");
         }
 
         // While waiting for an IDR after a decoder flush, drop non-keyframe
@@ -840,7 +792,7 @@ impl AvcDecoder for H264Decoder {
         // decode, matching grdp's keyframeWaitLimit behaviour: the server may
         // not send an IDR in the RDPGFX pipeline in response to SuppressOutput.
         if self.needs_keyframe {
-            if !needs_flush {
+            if !has_keyframe {
                 self.keyframe_wait_count += 1;
                 if self.keyframe_wait_count < KEYFRAME_WAIT_LIMIT {
                     return None;
@@ -850,7 +802,7 @@ impl AvcDecoder for H264Decoder {
                     KEYFRAME_WAIT_LIMIT
                 );
             }
-            // needs_flush → IDR/SPS present, or wait limit reached: clear the wait.
+            // keyframe present, or wait limit reached: clear the wait.
             self.needs_keyframe = false;
             self.keyframe_wait_count = 0;
         }
@@ -870,7 +822,7 @@ impl AvcDecoder for H264Decoder {
         // here would leave most of the decoded frame as uninitialised zeroes,
         // causing visual corruption.  Restore the hint afterwards so post_frame
         // still benefits from the region optimisation.
-        let early_frame = if self.use_hw && !needs_flush {
+        let early_frame = if self.use_hw {
             let saved_hint = std::mem::take(&mut self.region_hint);
             let ef = self.take_decoded_frame();
             self.region_hint = saved_hint;
@@ -883,27 +835,15 @@ impl AvcDecoder for H264Decoder {
 
         // AVERROR(EAGAIN) from send_packet means the packet was NOT accepted —
         // the decoder has buffered output that must be consumed first.
-        // For VideoToolbox (HW): flush the decoder and wait for a keyframe,
-        // matching grdp's behaviour (av_hwframe_transfer_data cannot unblock a
-        // stalled VT session; a full flush + IDR is the only safe recovery).
-        // For SW decode: drain the output buffer, then retry once.
+        // Drain the output buffer and retry once. Flushing here would discard
+        // VideoToolbox reference state and guarantee that every following
+        // P-frame needs an IDR.
         match self.decoder.send_packet(&packet) {
             Ok(()) => {}
             Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::ffi::EAGAIN => {
-                if self.use_hw {
-                    log::debug!("[h264] VT send_packet EAGAIN — flushing decoder, waiting for IDR");
-                    self.decoder.flush();
-                    self.decoder_flushed = true;
-                    self.needs_keyframe = true;
-                    self.request_keyframe = false;
-                    self.keyframe_wait_count = 0;
-                    self.consecutive_eagain = 0;
-                    self.drain_count = 0; // early_frame is pre-flush, discard it
-                    return None;
-                }
-                log::debug!("[h264] SW send_packet EAGAIN — draining and retrying");
+                log::debug!("[h264] send_packet EAGAIN — draining and retrying");
                 self.take_decoded_frame(); // drain whatever is buffered
-                // Retry the packet now that the output buffer is free.
+                                           // Retry the packet now that the output buffer is free.
                 if let Err(e) = self.decoder.send_packet(&packet) {
                     log::warn!("[h264] send_packet retry failed: {}", e);
                     self.recreate_decoder();
@@ -939,22 +879,13 @@ impl AvcDecoder for H264Decoder {
         }
 
         // Both early_frame and post_frame returned nothing — VT is stalled.
-        // After EAGAIN_FLUSH_THRESHOLD consecutive occurrences on the HW path,
+        // After EAGAIN_KEYFRAME_THRESHOLD consecutive occurrences on the HW path,
         // request an IDR so the server sends a fresh reference frame.  Keep
         // feeding P-frames: if the server ignores the request and never sends an
         // IDR, VT can still recover with the references it already has.
-        // After STALL_SW_FALLBACK_THRESHOLD consecutive EAGAINs, VT is considered
-        // permanently stalled; switch to FFmpeg SW decode (matching grdp's
-        // HW-stall recovery path).
         if self.use_hw {
             self.consecutive_eagain += 1;
-            if self.consecutive_eagain >= STALL_SW_FALLBACK_THRESHOLD {
-                log::debug!(
-                    "[h264] VT stalled ({} consecutive EAGAINs) — switching to SW fallback",
-                    self.consecutive_eagain
-                );
-                self.recreate_as_sw();
-            } else if self.consecutive_eagain >= EAGAIN_FLUSH_THRESHOLD && !self.request_keyframe {
+            if self.consecutive_eagain >= EAGAIN_KEYFRAME_THRESHOLD && !self.request_keyframe {
                 log::debug!(
                     "[h264] VT stalled ({} consecutive EAGAINs) — requesting IDR without flush",
                     self.consecutive_eagain
@@ -966,9 +897,8 @@ impl AvcDecoder for H264Decoder {
         None
     }
 
-    /// Returns `true` while the decoder requires an IDR keyframe before it can
-    /// produce output.  This is set at startup and after a decoder flush caused
-    /// by a critical VT error (send_packet EAGAIN on the HW path).
+    /// Returns `true` while the decoder requires an IDR after an explicit
+    /// decoder reset.
     ///
     /// NOTE: `request_keyframe` (soft hint after consecutive EAGAINs) is
     /// intentionally NOT included here.  Including it caused an infinite
@@ -980,7 +910,7 @@ impl AvcDecoder for H264Decoder {
     }
 
     /// Returns `true` (and clears the flag) when a soft IDR request should be
-    /// sent to the server.  Set after `EAGAIN_FLUSH_THRESHOLD` consecutive
+    /// sent to the server.  Set after `EAGAIN_KEYFRAME_THRESHOLD` consecutive
     /// receive_frame EAGAINs.  Unlike `needs_keyframe`, P-frames continue to
     /// be accepted — only a force-refresh PDU is sent, no decoder flush.
     fn take_request_keyframe(&mut self) -> bool {
@@ -1004,12 +934,6 @@ impl AvcDecoder for H264Decoder {
     fn take_drain_count(&mut self) -> usize {
         let v = self.drain_count;
         self.drain_count = 0;
-        v
-    }
-
-    fn take_hw_stalled(&mut self) -> bool {
-        let v = self.hw_stalled;
-        self.hw_stalled = false;
         v
     }
 
@@ -1041,18 +965,14 @@ impl AvcDecoder for H264Decoder {
 
     fn decode_nv12(&mut self, data: &[u8]) -> Option<rustrdp_core::avc::NV12Frame> {
         self.drain_count = 0;
-        let needs_flush = packet_needs_decoder_flush(data);
-
-        if needs_flush {
+        let has_keyframe = packet_has_keyframe(data);
+        if has_keyframe {
             self.consecutive_eagain = 0;
             self.keyframe_wait_count = 0;
             self.request_keyframe = false;
-            self.decoder.flush();
-            self.decoder_flushed = true;
-            log::debug!("[h264] DPB flush triggered before IDR/SPS packet");
         }
 
-        if self.needs_keyframe && !needs_flush {
+        if self.needs_keyframe && !has_keyframe {
             self.keyframe_wait_count += 1;
             if self.keyframe_wait_count < KEYFRAME_WAIT_LIMIT {
                 return None;
@@ -1069,7 +989,7 @@ impl AvcDecoder for H264Decoder {
             self.keyframe_wait_count = 0;
         }
 
-        let early_frame = if self.use_hw && !needs_flush {
+        let early_frame = if self.use_hw {
             let saved_hint = std::mem::take(&mut self.region_hint);
             let ef = self.take_decoded_frame_nv12();
             self.region_hint = saved_hint;
@@ -1083,18 +1003,7 @@ impl AvcDecoder for H264Decoder {
         match self.decoder.send_packet(&packet) {
             Ok(()) => {}
             Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::ffi::EAGAIN => {
-                if self.use_hw {
-                    log::debug!("[h264] VT send_packet EAGAIN — flushing decoder, waiting for IDR");
-                    self.decoder.flush();
-                    self.decoder_flushed = true;
-                    self.needs_keyframe = true;
-                    self.request_keyframe = false;
-                    self.keyframe_wait_count = 0;
-                    self.consecutive_eagain = 0;
-                    self.drain_count = 0;
-                    return None;
-                }
-                log::debug!("[h264] SW send_packet EAGAIN — draining and retrying");
+                log::debug!("[h264] decode_nv12 send_packet EAGAIN — draining and retrying");
                 let _ = self.take_decoded_frame_raw();
                 if let Err(e) = self.decoder.send_packet(&packet) {
                     log::warn!("[h264] send_packet retry failed: {}", e);
@@ -1126,13 +1035,7 @@ impl AvcDecoder for H264Decoder {
 
         if self.use_hw {
             self.consecutive_eagain += 1;
-            if self.consecutive_eagain >= STALL_SW_FALLBACK_THRESHOLD {
-                log::debug!(
-                    "[h264] decode_nv12: VT stalled ({} consecutive EAGAINs) — switching to SW fallback",
-                    self.consecutive_eagain
-                );
-                self.recreate_as_sw();
-            } else if self.consecutive_eagain >= EAGAIN_FLUSH_THRESHOLD && !self.request_keyframe {
+            if self.consecutive_eagain >= EAGAIN_KEYFRAME_THRESHOLD && !self.request_keyframe {
                 log::debug!(
                     "[h264] VT stalled ({} consecutive EAGAINs) — requesting IDR without flush",
                     self.consecutive_eagain
@@ -1154,24 +1057,20 @@ impl AvcDecoder for H264Decoder {
     /// Y plane from lc=0/1 main-stream decodes and later combines it with the
     /// auxiliary stream's chroma planes.
     ///
-    /// Shares the same flush, early-drain and EAGAIN logic as `decode()`.
+    /// Shares the same keyframe, early-drain and EAGAIN logic as `decode()`.
     fn decode_i420(
         &mut self,
         data: &[u8],
     ) -> Option<(Vec<u8>, u32, u32, rustrdp_core::avc::I420Frame)> {
         self.drain_count = 0;
-        let needs_flush = packet_needs_decoder_flush(data);
-
-        if needs_flush {
+        let has_keyframe = packet_has_keyframe(data);
+        if has_keyframe {
             self.consecutive_eagain = 0;
             self.keyframe_wait_count = 0;
             self.request_keyframe = false;
-            self.decoder.flush();
-            self.decoder_flushed = true;
-            log::debug!("[h264] decode_i420: DPB flush triggered before IDR/SPS packet");
         }
 
-        if self.needs_keyframe && !needs_flush {
+        if self.needs_keyframe && !has_keyframe {
             self.keyframe_wait_count += 1;
             if self.keyframe_wait_count < KEYFRAME_WAIT_LIMIT {
                 return None;
@@ -1189,33 +1088,22 @@ impl AvcDecoder for H264Decoder {
         }
 
         // VT pre-drain: capture any async frame completed since last decode.
-        let early_result: Option<(Vec<u8>, u32, u32, rustrdp_core::avc::I420Frame)> =
-            if self.use_hw && !needs_flush {
-                let saved_hint = std::mem::take(&mut self.region_hint);
-                let ef = self.take_decoded_frame_with_i420();
-                self.region_hint = saved_hint;
-                ef
-            } else {
-                None
-            };
+        let early_result: Option<(Vec<u8>, u32, u32, rustrdp_core::avc::I420Frame)> = if self.use_hw
+        {
+            let saved_hint = std::mem::take(&mut self.region_hint);
+            let ef = self.take_decoded_frame_with_i420();
+            self.region_hint = saved_hint;
+            ef
+        } else {
+            None
+        };
 
         let packet = ffmpeg::Packet::copy(data);
 
         match self.decoder.send_packet(&packet) {
             Ok(()) => {}
             Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::ffi::EAGAIN => {
-                if self.use_hw {
-                    log::debug!("[h264] decode_i420: VT send_packet EAGAIN — flushing, waiting for IDR");
-                    self.decoder.flush();
-                    self.decoder_flushed = true;
-                    self.needs_keyframe = true;
-                    self.request_keyframe = false;
-                    self.keyframe_wait_count = 0;
-                    self.consecutive_eagain = 0;
-                    self.drain_count = 0;
-                    return None;
-                }
-                log::debug!("[h264] decode_i420: SW send_packet EAGAIN — draining and retrying");
+                log::debug!("[h264] decode_i420 send_packet EAGAIN — draining and retrying");
                 let _ = self.take_decoded_frame_raw();
                 if let Err(e) = self.decoder.send_packet(&packet) {
                     log::warn!("[h264] decode_i420: send_packet retry failed: {}", e);
@@ -1248,13 +1136,7 @@ impl AvcDecoder for H264Decoder {
 
         if self.use_hw {
             self.consecutive_eagain += 1;
-            if self.consecutive_eagain >= STALL_SW_FALLBACK_THRESHOLD {
-                log::debug!(
-                    "[h264] decode_i420: VT stalled ({} consecutive EAGAINs) — switching to SW fallback",
-                    self.consecutive_eagain
-                );
-                self.recreate_as_sw();
-            } else if self.consecutive_eagain >= EAGAIN_FLUSH_THRESHOLD && !self.request_keyframe {
+            if self.consecutive_eagain >= EAGAIN_KEYFRAME_THRESHOLD && !self.request_keyframe {
                 log::debug!(
                     "[h264] decode_i420: VT stalled ({} consecutive EAGAINs) — requesting IDR",
                     self.consecutive_eagain

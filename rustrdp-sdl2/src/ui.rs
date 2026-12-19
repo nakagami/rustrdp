@@ -76,9 +76,9 @@ pub struct RdpUI {
     nv12_tex_w: u32,
     nv12_tex_h: u32,
     nv12_ready: bool,
-    texture: Texture,                               // dropped after nv12_tex
+    texture: Texture, // dropped after nv12_tex
     texture_creator: TextureCreator<WindowContext>,
-    canvas: Canvas<Window>,                         // dropped last: SDL_DestroyRenderer
+    canvas: Canvas<Window>, // dropped last: SDL_DestroyRenderer
     /// CPU-side BGRA back-buffer: compositing target for incremental bitmap tiles.
     back_buf: Vec<u8>,
     width: u16,
@@ -88,7 +88,9 @@ pub struct RdpUI {
 impl Drop for RdpUI {
     fn drop(&mut self) {
         if !self.nv12_tex.is_null() {
-            unsafe { sdl2::sys::SDL_DestroyTexture(self.nv12_tex); }
+            unsafe {
+                sdl2::sys::SDL_DestroyTexture(self.nv12_tex);
+            }
             self.nv12_tex = std::ptr::null_mut();
         }
     }
@@ -114,10 +116,7 @@ impl RdpUI {
         let canvas = match window.into_canvas().accelerated().present_vsync().build() {
             Ok(canvas) => canvas,
             Err(err) => {
-                log::warn!(
-                    "vsync renderer unavailable, trying without vsync: {}",
-                    err
-                );
+                log::warn!("vsync renderer unavailable, trying without vsync: {}", err);
                 // into_canvas() consumed window; build a new one for the fallback.
                 let window = video_subsystem
                     .window(title, width as u32, height as u32)
@@ -163,13 +162,14 @@ impl RdpUI {
             );
         }
 
-        let (nv12_tex, nv12_tex_w, nv12_tex_h) = match create_and_init_nv12_texture(canvas.raw(), width as u32, height as u32) {
-            Ok(tex) => (tex, width as u32, height as u32),
-            Err(e) => {
-                log::warn!("NV12 texture unavailable, will use BGRA fallback: {}", e);
-                (std::ptr::null_mut(), 0, 0)
-            }
-        };
+        let (nv12_tex, nv12_tex_w, nv12_tex_h) =
+            match create_and_init_nv12_texture(canvas.raw(), width as u32, height as u32) {
+                Ok(tex) => (tex, width as u32, height as u32),
+                Err(e) => {
+                    log::warn!("NV12 texture unavailable, will use BGRA fallback: {}", e);
+                    (std::ptr::null_mut(), 0, 0)
+                }
+            };
 
         Ok(RdpUI {
             nv12_tex,
@@ -228,13 +228,17 @@ impl RdpUI {
         self.height = height;
         // Recreate NV12 texture at the new dimensions
         if !self.nv12_tex.is_null() {
-            unsafe { sdl2::sys::SDL_DestroyTexture(self.nv12_tex); }
+            unsafe {
+                sdl2::sys::SDL_DestroyTexture(self.nv12_tex);
+            }
             self.nv12_tex = std::ptr::null_mut();
             self.nv12_tex_w = 0;
             self.nv12_tex_h = 0;
             self.nv12_ready = false;
         }
-        if let Ok(tex) = create_and_init_nv12_texture(self.canvas.raw(), width as u32, height as u32) {
+        if let Ok(tex) =
+            create_and_init_nv12_texture(self.canvas.raw(), width as u32, height as u32)
+        {
             self.nv12_tex = tex;
             self.nv12_tex_w = width as u32;
             self.nv12_tex_h = height as u32;
@@ -272,8 +276,11 @@ impl RdpUI {
                 self.back_buf[start..start + w * 4].fill(0);
             }
             let zeros = vec![0u8; w * h * 4];
-            self.texture
-                .update(Some(Rect::new(x as i32, y as i32, w as u32, h as u32)), &zeros, w * 4)?;
+            self.texture.update(
+                Some(Rect::new(x as i32, y as i32, w as u32, h as u32)),
+                &zeros,
+                w * 4,
+            )?;
         }
         Ok(())
     }
@@ -293,16 +300,28 @@ impl RdpUI {
 
     /// Upload a raw NV12 frame to the GPU texture but do **not** present.
     /// Call `present_composed` once after draining all pending frames.
-    pub fn upload_nv12_frame(&mut self, frame: &rustrdp_core::avc::NV12Frame) -> Result<(), Box<dyn Error>> {
+    pub fn upload_nv12_frame(
+        &mut self,
+        frame: &rustrdp_core::avc::NV12Frame,
+    ) -> Result<(), Box<dyn Error>> {
         let scr_w = self.width as i32;
         let scr_h = self.height as i32;
 
-        if self.nv12_tex.is_null() || self.nv12_tex_w != self.width as u32 || self.nv12_tex_h != self.height as u32 {
+        if self.nv12_tex.is_null()
+            || self.nv12_tex_w != self.width as u32
+            || self.nv12_tex_h != self.height as u32
+        {
             if !self.nv12_tex.is_null() {
-                unsafe { sdl2::sys::SDL_DestroyTexture(self.nv12_tex); }
+                unsafe {
+                    sdl2::sys::SDL_DestroyTexture(self.nv12_tex);
+                }
                 self.nv12_tex = std::ptr::null_mut();
             }
-            if let Ok(tex) = create_and_init_nv12_texture(self.canvas.raw(), self.width as u32, self.height as u32) {
+            if let Ok(tex) = create_and_init_nv12_texture(
+                self.canvas.raw(),
+                self.width as u32,
+                self.height as u32,
+            ) {
                 self.nv12_tex = tex;
                 self.nv12_tex_w = self.width as u32;
                 self.nv12_tex_h = self.height as u32;
@@ -353,7 +372,8 @@ impl RdpUI {
     /// Background layer: NV12 hardware-decoded video frame.
     /// Foreground overlay: BGRA texture (with SDL_BLENDMODE_BLEND) for UI, mouse, and bitmaps.
     pub fn present_composed(&mut self) -> Result<(), Box<dyn Error>> {
-        self.canvas.set_draw_color(sdl2::pixels::Color::RGB(0, 0, 0));
+        self.canvas
+            .set_draw_color(sdl2::pixels::Color::RGB(0, 0, 0));
         self.canvas.clear();
 
         if self.nv12_ready && !self.nv12_tex.is_null() {
@@ -373,7 +393,8 @@ impl RdpUI {
 
     /// Save current canvas content to a BMP file.
     pub fn save_screenshot(&mut self, path: &str) -> Result<(), Box<dyn Error>> {
-        self.canvas.set_draw_color(sdl2::pixels::Color::RGB(0, 0, 0));
+        self.canvas
+            .set_draw_color(sdl2::pixels::Color::RGB(0, 0, 0));
         self.canvas.clear();
 
         if self.nv12_ready && !self.nv12_tex.is_null() {
@@ -401,7 +422,6 @@ impl RdpUI {
         log::info!("Screenshot saved to {}", path);
         Ok(())
     }
-
 
     /// Blit one bitmap tile into the CPU back-buffer, then upload that rect to the SDL texture.
     ///
@@ -576,8 +596,7 @@ impl RdpUI {
         }
 
         // Upload the updated rect to the SDL texture
-        self.texture
-            .update(Some(rect), &patch_buf, clip_w * 4)?;
+        self.texture.update(Some(rect), &patch_buf, clip_w * 4)?;
         Ok(true)
     }
 
@@ -632,5 +651,13 @@ impl RdpUI {
 
     pub fn get_window_size(&self) -> (u16, u16) {
         (self.width, self.height)
+    }
+
+    pub fn get_local_window_size(&self) -> (u16, u16) {
+        let (width, height) = self.canvas.window().size();
+        (
+            width.min(u16::MAX as u32) as u16,
+            height.min(u16::MAX as u32) as u16,
+        )
     }
 }

@@ -52,6 +52,41 @@ fn reconnect_backoff(attempt: u32) -> Duration {
     Duration::from_millis(ms.min(30_000))
 }
 
+fn scale_mouse_coordinate(value: i32, remote_size: u16, local_size: u16) -> u16 {
+    if local_size == 0 || remote_size == local_size {
+        return value.clamp(0, remote_size.saturating_sub(1) as i32) as u16;
+    }
+    let scaled = (i64::from(value) * i64::from(remote_size) + i64::from(local_size) / 2)
+        / i64::from(local_size);
+    scaled.clamp(0, i64::from(remote_size.saturating_sub(1))) as u16
+}
+
+fn scale_mouse_position(
+    x: i32,
+    y: i32,
+    remote_width: u16,
+    remote_height: u16,
+    (local_width, local_height): (u16, u16),
+) -> (u16, u16) {
+    (
+        scale_mouse_coordinate(x, remote_width, local_width),
+        scale_mouse_coordinate(y, remote_height, local_height),
+    )
+}
+
+#[cfg(test)]
+mod coordinate_tests {
+    use super::scale_mouse_position;
+
+    #[test]
+    fn scales_constrained_local_window_to_remote_desktop() {
+        assert_eq!(
+            scale_mouse_position(800, 1064, 1920, 1080, (1920, 1065)),
+            (800, 1079)
+        );
+    }
+}
+
 /// Clip a bitmap's destination rect to the screen.  Returns `None` when the
 /// patch falls entirely outside the visible area.
 fn clipped_dest_rect(bm: &Bitmap, scr_w: u16, scr_h: u16) -> Option<Rect> {
@@ -132,10 +167,25 @@ fn build_cursor_rgba(
                     };
                     let o = (y * w + x) * 4;
                     match (a, xb) {
-                        (0, 0) => { rgba[o]=0;   rgba[o+1]=0;   rgba[o+2]=0;   rgba[o+3]=255; }
-                        (0, 1) => { rgba[o]=255; rgba[o+1]=255; rgba[o+2]=255; rgba[o+3]=255; }
+                        (0, 0) => {
+                            rgba[o] = 0;
+                            rgba[o + 1] = 0;
+                            rgba[o + 2] = 0;
+                            rgba[o + 3] = 255;
+                        }
+                        (0, 1) => {
+                            rgba[o] = 255;
+                            rgba[o + 1] = 255;
+                            rgba[o + 2] = 255;
+                            rgba[o + 3] = 255;
+                        }
                         (1, 0) => {} // transparent (already 0)
-                        _      => { rgba[o]=0;   rgba[o+1]=0;   rgba[o+2]=0;   rgba[o+3]=255; }
+                        _ => {
+                            rgba[o] = 0;
+                            rgba[o + 1] = 0;
+                            rgba[o + 2] = 0;
+                            rgba[o + 3] = 255;
+                        }
                     }
                 }
             }
@@ -150,11 +200,22 @@ fn build_cursor_rgba(
                         continue;
                     }
                     let o = (y * w + x) * 4;
-                    let (b, g, r, a) = (xor_data[s], xor_data[s+1], xor_data[s+2], xor_data[s+3]);
+                    let (b, g, r, a) = (
+                        xor_data[s],
+                        xor_data[s + 1],
+                        xor_data[s + 2],
+                        xor_data[s + 3],
+                    );
                     if a != 0 {
-                        rgba[o]=r; rgba[o+1]=g; rgba[o+2]=b; rgba[o+3]=a;
+                        rgba[o] = r;
+                        rgba[o + 1] = g;
+                        rgba[o + 2] = b;
+                        rgba[o + 3] = a;
                     } else if and_bit(x, y) == 0 {
-                        rgba[o]=r; rgba[o+1]=g; rgba[o+2]=b; rgba[o+3]=255;
+                        rgba[o] = r;
+                        rgba[o + 1] = g;
+                        rgba[o + 2] = b;
+                        rgba[o + 3] = 255;
                     }
                     // else transparent
                 }
@@ -171,7 +232,10 @@ fn build_cursor_rgba(
                     }
                     let o = (y * w + x) * 4;
                     if and_bit(x, y) == 0 {
-                        rgba[o]=xor_data[s+2]; rgba[o+1]=xor_data[s+1]; rgba[o+2]=xor_data[s]; rgba[o+3]=255;
+                        rgba[o] = xor_data[s + 2];
+                        rgba[o + 1] = xor_data[s + 1];
+                        rgba[o + 2] = xor_data[s];
+                        rgba[o + 3] = 255;
                     }
                     // else transparent
                 }
@@ -230,7 +294,30 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let audio_subsystem = sdl_context.audio()?;
     let input_handler = InputHandler::new(config.swap_alt_meta);
     let mut rdp_ui = RdpUI::new(&sdl_context, config.width, config.height, "RDP Client")?;
+    let actual_size = rdp_ui.get_local_window_size();
+    if actual_size != (config.width, config.height) {
+        log::info!(
+            "Local window size constrained by OS; preserving remote desktop size configured={}x{} local={}x{}",
+            config.width,
+            config.height,
+            actual_size.0,
+            actual_size.1
+        );
+    }
     let mut event_pump = sdl_context.event_pump()?;
+    // SDL 2.32+ on macOS may emit event type 0x207 (an internal window event
+    // extension) that sdl2 0.35 cannot decode and aborts on. Disabling that
+    // unknown type preserves all keyboard/mouse/window events used by the UI.
+    unsafe {
+        // Disable display and extension event ranges. Window/input events remain
+        // enabled at their well-known base IDs.
+        for event_type in 0x150..0x200 {
+            sdl2::sys::SDL_EventState(event_type, sdl2::sys::SDL_DISABLE as i32);
+        }
+        for event_type in 0x201..0x300 {
+            sdl2::sys::SDL_EventState(event_type, sdl2::sys::SDL_DISABLE as i32);
+        }
+    }
     let mut cursor_cache: HashMap<u16, Cursor> = HashMap::new();
     let mut cursor_visible = true;
 
@@ -254,52 +341,57 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
         log::info!(
             "Starting RDP client {}x{} → {}:{}",
-            session_width, session_height,
-            config.host, config.port
+            session_width,
+            session_height,
+            config.host,
+            config.port
         );
+        let mut local_window_size = rdp_ui.get_local_window_size();
 
         let mut session_config = config.clone();
         session_config.width = session_width;
         session_config.height = session_height;
 
-        let rdp_session = match tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            RdpConnection::connect(&session_config),
-        )
-        .await
-        {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                consecutive_failures += 1;
-                log::error!(
-                    "Connection failed (attempt {}/{}): {}",
-                    consecutive_failures, MAX_RECONNECT_ATTEMPTS, e
-                );
-                if consecutive_failures >= MAX_RECONNECT_ATTEMPTS {
-                    log::error!("Max reconnect attempts reached, giving up");
-                    break 'session;
+        let rdp_session =
+            match tokio::time::timeout(CONNECT_TIMEOUT, RdpConnection::connect(&session_config))
+                .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    consecutive_failures += 1;
+                    log::error!(
+                        "Connection failed (attempt {}/{}): {}",
+                        consecutive_failures,
+                        MAX_RECONNECT_ATTEMPTS,
+                        e
+                    );
+                    if consecutive_failures >= MAX_RECONNECT_ATTEMPTS {
+                        log::error!("Max reconnect attempts reached, giving up");
+                        break 'session;
+                    }
+                    let delay = reconnect_backoff(consecutive_failures);
+                    log::info!("Retrying in {:?}", delay);
+                    tokio::time::sleep(delay).await;
+                    continue 'session;
                 }
-                let delay = reconnect_backoff(consecutive_failures);
-                log::info!("Retrying in {:?}", delay);
-                tokio::time::sleep(delay).await;
-                continue 'session;
-            }
-            Err(_) => {
-                consecutive_failures += 1;
-                log::error!(
-                    "Connection timed out after {:?} (attempt {}/{})",
-                    CONNECT_TIMEOUT, consecutive_failures, MAX_RECONNECT_ATTEMPTS
-                );
-                if consecutive_failures >= MAX_RECONNECT_ATTEMPTS {
-                    log::error!("Max reconnect attempts reached, giving up");
-                    break 'session;
+                Err(_) => {
+                    consecutive_failures += 1;
+                    log::error!(
+                        "Connection timed out after {:?} (attempt {}/{})",
+                        CONNECT_TIMEOUT,
+                        consecutive_failures,
+                        MAX_RECONNECT_ATTEMPTS
+                    );
+                    if consecutive_failures >= MAX_RECONNECT_ATTEMPTS {
+                        log::error!("Max reconnect attempts reached, giving up");
+                        break 'session;
+                    }
+                    let delay = reconnect_backoff(consecutive_failures);
+                    log::info!("Retrying in {:?}", delay);
+                    tokio::time::sleep(delay).await;
+                    continue 'session;
                 }
-                let delay = reconnect_backoff(consecutive_failures);
-                log::info!("Retrying in {:?}", delay);
-                tokio::time::sleep(delay).await;
-                continue 'session;
-            }
-        };
+            };
 
         // Reset per-session audio state on each (re)connect.
         let mut audio_queue: Option<AudioQueue<i16>> = None;
@@ -444,40 +536,53 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         }
                     }
                     Event::MouseMotion { x, y, .. } => {
+                        let (x, y) = scale_mouse_position(
+                            x,
+                            y,
+                            session_width,
+                            session_height,
+                            rdp_ui.get_local_window_size(),
+                        );
                         // Mouse moves are high-frequency: use try_send so that only
                         // the latest position is forwarded when the channel is full.
-                        input_tx
-                            .try_send(InputCmd::MouseMove {
-                                x: x as u16,
-                                y: y as u16,
-                            })
-                            .ok();
+                        input_tx.try_send(InputCmd::MouseMove { x, y }).ok();
                     }
                     Event::MouseButtonDown {
                         mouse_btn, x, y, ..
                     } => {
-                        if let Some((btn, _)) =
-                            input_handler.handle_mouse_button(mouse_btn, true)
-                        {
+                        let (x, y) = scale_mouse_position(
+                            x,
+                            y,
+                            session_width,
+                            session_height,
+                            rdp_ui.get_local_window_size(),
+                        );
+                        if let Some((btn, _)) = input_handler.handle_mouse_button(mouse_btn, true) {
                             pending_inputs.push(InputCmd::MouseButton {
                                 btn,
                                 down: true,
-                                x: x as u16,
-                                y: y as u16,
+                                x,
+                                y,
                             });
                         }
                     }
                     Event::MouseButtonUp {
                         mouse_btn, x, y, ..
                     } => {
-                        if let Some((btn, _)) =
-                            input_handler.handle_mouse_button(mouse_btn, false)
+                        let (x, y) = scale_mouse_position(
+                            x,
+                            y,
+                            session_width,
+                            session_height,
+                            rdp_ui.get_local_window_size(),
+                        );
+                        if let Some((btn, _)) = input_handler.handle_mouse_button(mouse_btn, false)
                         {
                             pending_inputs.push(InputCmd::MouseButton {
                                 btn,
                                 down: false,
-                                x: x as u16,
-                                y: y as u16,
+                                x,
+                                y,
                             });
                         }
                     }
@@ -488,9 +593,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     }
                     Event::Window {
                         win_event:
-                            WindowEvent::Exposed
-                            | WindowEvent::Restored
-                            | WindowEvent::FocusGained,
+                            WindowEvent::Exposed | WindowEvent::Restored | WindowEvent::FocusGained,
                         ..
                     } => {
                         if let Err(e) = rdp_ui.repaint() {
@@ -506,7 +609,17 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     } => {
                         let rw = (data1 as u16).max(1);
                         let rh = (data2 as u16).max(1);
-                        pending_resize = Some((rw, rh, Instant::now()));
+                        let previous = local_window_size;
+                        local_window_size = (rw, rh);
+                        if previous == (rw, rh) {
+                            log::debug!(
+                                "Ignoring unchanged startup/OS window resize: {}x{}",
+                                rw,
+                                rh
+                            );
+                        } else {
+                            pending_resize = Some((rw, rh, Instant::now()));
+                        }
                     }
                     _ => {}
                 }
@@ -514,8 +627,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
             // Flush accumulated wheel delta as a single event.
             if pending_wheel != 0 {
-                let clamped =
-                    pending_wheel.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                let clamped = pending_wheel.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
                 input_tx
                     .try_send(InputCmd::MouseWheel { delta: clamped })
                     .ok();
@@ -532,19 +644,16 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
 
-            // Watchdog for initial black screen / never-shown-a-frame:
-            // Send ForceRefresh and MouseMove at 2.5s if no genuine frame has been shown yet.
+            // Watchdog for initial black screen / never-shown-a-frame.
+            // Send one ForceRefresh only; repeated suppress→allow cycles can
+            // disconnect Windows while the graphics pipeline is warming up.
             if !ever_showed_frame && pending_resize.is_none() {
                 let elapsed = session_start.elapsed();
-                if elapsed >= Duration::from_millis(2500)
-                    && (never_shown_last_keyframe.is_none()
-                        || never_shown_last_keyframe.unwrap().elapsed() >= Duration::from_secs(2))
-                {
-                    log::warn!(
-                        "Black screen, sending ForceRefresh and MouseMove sinceStart={:.3}s",
+                if elapsed >= Duration::from_millis(2500) && never_shown_last_keyframe.is_none() {
+                    log::info!(
+                        "No frame yet, sending ForceRefresh sinceStart={:.3}s",
                         elapsed.as_secs_f64()
                     );
-                    pending_inputs.push(InputCmd::MouseMove { x: 500, y: 500 });
                     pending_inputs.push(InputCmd::ForceRefresh);
                     never_shown_last_keyframe = Some(Instant::now());
                 }
@@ -679,7 +788,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             // Drop the packet when the queue is near-full to prevent
                             // ever-growing latency.  Mirrors grdpsdl2's audio drop logic.
                             if q.size() >= MAX_AUDIO_QUEUE_BYTES {
-                                log::debug!("[audio] queue full ({} bytes), dropping packet", q.size());
+                                log::debug!(
+                                    "[audio] queue full ({} bytes), dropping packet",
+                                    q.size()
+                                );
                             } else {
                                 let samples: Vec<i16> = data
                                     .chunks_exact(2)
@@ -729,9 +841,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                     sdl_context.mouse().show_cursor(true);
                                     cursor_visible = true;
                                 }
-                                if let Some(mut rgba) = build_cursor_rgba(
-                                    xor_bpp, width, height, &and_mask, &xor_data,
-                                ) {
+                                if let Some(mut rgba) =
+                                    build_cursor_rgba(xor_bpp, width, height, &and_mask, &xor_data)
+                                {
                                     match Surface::from_data(
                                         &mut rgba,
                                         width as u32,
@@ -750,10 +862,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                                     cursor_cache.insert(idx, cursor);
                                                 }
                                                 Err(e) => {
-                                                    log::warn!(
-                                                        "[cursor] from_surface error: {}",
-                                                        e
-                                                    )
+                                                    log::warn!("[cursor] from_surface error: {}", e)
                                                 }
                                             }
                                         }
@@ -778,7 +887,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             consecutive_failures += 1;
                             log::warn!(
                                 "Unexpected disconnect (failure {}/{}), will reconnect",
-                                consecutive_failures, MAX_RECONNECT_ATTEMPTS
+                                consecutive_failures,
+                                MAX_RECONNECT_ATTEMPTS
                             );
                             reconnect_dims = Some((session_width, session_height));
                             running = false;
@@ -912,7 +1022,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 let delay = reconnect_backoff(consecutive_failures);
                 log::info!(
                     "Reconnecting to {} ({}x{}) in {:?} (attempt {}/{})",
-                    config.host, rw, rh, delay, consecutive_failures, MAX_RECONNECT_ATTEMPTS
+                    config.host,
+                    rw,
+                    rh,
+                    delay,
+                    consecutive_failures,
+                    MAX_RECONNECT_ATTEMPTS
                 );
                 tokio::time::sleep(delay).await;
                 // Continue outer loop → new session.

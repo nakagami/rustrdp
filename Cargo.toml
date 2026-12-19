@@ -6,3 +6,9 @@ members = [
     "rustrdp-sdl2",
 ]
 resolver = "2"
+
+[profile.dev.package.rustrdp-core]
+opt-level = 3
+
+[profile.dev.package.rustrdp-sdl2]
+opt-level = 3

@@ -59,11 +59,34 @@ impl RdpConfig {
 }
 
 fn parse_window_size(size: &str) -> Result<(u16, u16), Box<dyn std::error::Error>> {
-    let parts: Vec<&str> = size.split('x').collect();
-    if parts.len() != 2 {
+    let trimmed = size.trim();
+    let (width, height) = trimmed
+        .split_once('x')
+        .ok_or("Window size must be in WxH format (e.g., 1920x1080)")?;
+    if width.is_empty() || height.is_empty() || height.contains('x') {
         return Err("Window size must be in WxH format (e.g., 1280x800)".into());
     }
-    let width = parts[0].parse::<u16>()?;
-    let height = parts[1].parse::<u16>()?;
+    let width = width.parse::<u16>()?;
+    let height = height.parse::<u16>()?;
+    if width == 0 || height == 0 {
+        return Err("Window width and height must be positive".into());
+    }
     Ok((width, height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_window_size;
+
+    #[test]
+    fn parses_window_size() {
+        assert_eq!(parse_window_size("1920x1080").unwrap(), (1920, 1080));
+    }
+
+    #[test]
+    fn rejects_invalid_window_size() {
+        assert!(parse_window_size("1920x0").is_err());
+        assert!(parse_window_size("1920").is_err());
+        assert!(parse_window_size("1920xx1080").is_err());
+    }
 }

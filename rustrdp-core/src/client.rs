@@ -111,9 +111,9 @@ pub struct RdpSession<T: Transport> {
 impl<T: Transport> RdpSession<T> {
     /// Perform full RDP login and return a ready session.
     ///
-    /// Pass `avc_factory` to enable H.264/AVC video decode.  The factory is
-    /// called twice internally: once for the primary decoder (main H.264 stream)
-    /// and once for the secondary decoder (AVC444 LC=2 chroma-upgrade stream).
+    /// Pass `avc_factory` to enable H.264/AVC video decode. The factory is
+    /// called once; AVC420/AVC444 substreams share that decoder so its reference
+    /// state stays synchronized with the server encoder.
     /// Return `None` from the factory to disable H.264.
     /// Use `None` for the factory itself in environments without H.264 support (WASM, CLI).
     pub async fn login(
@@ -302,7 +302,6 @@ impl<T: Transport> RdpSession<T> {
                 h.set_disable_avc444(disable_avc444);
                 if let Some(factory) = avc_factory {
                     h.set_avc_decoder(factory());
-                    h.set_avc_decoder2(factory());
                 }
                 h
             },
@@ -561,17 +560,20 @@ impl<T: Transport> RdpSession<T> {
 
             // Dispatch drdynvc static virtual channel data
             if Some(ch) == self.drdynvc_channel {
-                let (bitmaps, nv12_frames, h264_nals, audio_events, reset_size) = self.handle_drdynvc_data(&data).await;
+                let (bitmaps, nv12_frames, h264_nals, audio_events, reset_size) =
+                    self.handle_drdynvc_data(&data).await;
                 for ev in audio_events {
                     self.pending_audio.push_back(ev);
                 }
                 if let Some((width, height)) = reset_size {
                     self.width = width;
                     self.height = height;
-                    self.pending_events.push_back(RdpEvent::Resize { width, height });
+                    self.pending_events
+                        .push_back(RdpEvent::Resize { width, height });
                 }
                 if !nv12_frames.is_empty() {
-                    self.pending_events.push_back(RdpEvent::NV12Frame(nv12_frames));
+                    self.pending_events
+                        .push_back(RdpEvent::NV12Frame(nv12_frames));
                 }
                 if !h264_nals.is_empty() {
                     self.pending_events.push_back(RdpEvent::H264Nal(h264_nals));
@@ -587,7 +589,10 @@ impl<T: Transport> RdpSession<T> {
 
             // Ignore message channel packets (auto-detect / bandwidth probes)
             if Some(ch) == self.msg_channel {
-                log::debug!("[recv_event] ignoring msg_channel packet len={}", data.len());
+                log::debug!(
+                    "[recv_event] ignoring msg_channel packet len={}",
+                    data.len()
+                );
                 continue;
             }
 
@@ -757,8 +762,15 @@ impl<T: Transport> RdpSession<T> {
         }
 
         let assembled = std::mem::take(&mut self.drdynvc_frag);
-        let (bitmaps, nv12_frames, h264_nals, responses, audio_events, needs_force_refresh, reset_size) =
-            self.drdynvc_handler.process(&assembled);
+        let (
+            bitmaps,
+            nv12_frames,
+            h264_nals,
+            responses,
+            audio_events,
+            needs_force_refresh,
+            reset_size,
+        ) = self.drdynvc_handler.process(&assembled);
 
         // Send any outgoing DRDYNVC PDUs (CAPS response, FRAME_ACK, audio replies, etc.)
         for resp in responses {
@@ -950,7 +962,10 @@ fn parse_bitmap_update(data: &[u8], pos: &mut usize) -> Vec<Bitmap> {
             // 1/4/8 bpp indexed formats reference a palette this client does
             // not negotiate (it advertises 24 bpp); skip the update instead
             // of emitting undecodable data.
-            log::warn!("[bitmap] skipping bitmap with unsupported bit depth {}", bpp);
+            log::warn!(
+                "[bitmap] skipping bitmap with unsupported bit depth {}",
+                bpp
+            );
             continue;
         }
 
@@ -1143,22 +1158,40 @@ fn parse_pointer_update(data: &[u8]) -> Option<PointerEvent> {
         return None;
     }
     let mut pos = 0;
-    let xor_bpp  = u16::from_le_bytes([data[pos], data[pos+1]]); pos += 2;
-    let idx      = u16::from_le_bytes([data[pos], data[pos+1]]); pos += 2;
-    let hot_x    = u16::from_le_bytes([data[pos], data[pos+1]]); pos += 2;
-    let hot_y    = u16::from_le_bytes([data[pos], data[pos+1]]); pos += 2;
-    let width    = u16::from_le_bytes([data[pos], data[pos+1]]); pos += 2;
-    let height   = u16::from_le_bytes([data[pos], data[pos+1]]); pos += 2;
-    let mask_len = u16::from_le_bytes([data[pos], data[pos+1]]) as usize; pos += 2;
-    let data_len = u16::from_le_bytes([data[pos], data[pos+1]]) as usize; pos += 2;
+    let xor_bpp = u16::from_le_bytes([data[pos], data[pos + 1]]);
+    pos += 2;
+    let idx = u16::from_le_bytes([data[pos], data[pos + 1]]);
+    pos += 2;
+    let hot_x = u16::from_le_bytes([data[pos], data[pos + 1]]);
+    pos += 2;
+    let hot_y = u16::from_le_bytes([data[pos], data[pos + 1]]);
+    pos += 2;
+    let width = u16::from_le_bytes([data[pos], data[pos + 1]]);
+    pos += 2;
+    let height = u16::from_le_bytes([data[pos], data[pos + 1]]);
+    pos += 2;
+    let mask_len = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+    pos += 2;
+    let data_len = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+    pos += 2;
 
     if pos + data_len + mask_len > data.len() {
         return None;
     }
-    let xor_data = data[pos..pos + data_len].to_vec(); pos += data_len;
+    let xor_data = data[pos..pos + data_len].to_vec();
+    pos += data_len;
     let and_mask = data[pos..pos + mask_len].to_vec();
 
-    Some(PointerEvent::Update { idx, xor_bpp, hot_x, hot_y, width, height, and_mask, xor_data })
+    Some(PointerEvent::Update {
+        idx,
+        xor_bpp,
+        hot_x,
+        hot_y,
+        width,
+        height,
+        and_mask,
+        xor_data,
+    })
 }
 
 fn parse_surface_commands(data: &[u8]) -> (Vec<Bitmap>, Vec<u32>) {

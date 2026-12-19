@@ -1,6 +1,6 @@
-use crate::bitmap::Bitmap;
 use crate::avc::NV12Frame;
-use crate::protocol::rdpgfx::{RdpgfxHandler, H264NalEvent};
+use crate::bitmap::Bitmap;
+use crate::protocol::rdpgfx::{H264NalEvent, RdpgfxHandler};
 use crate::protocol::rdpsnd::{AudioEvent, RdpsndHandler};
 /// DRDYNVC (MS-RDPEDYC) dynamic virtual channel handler.
 ///
@@ -49,8 +49,6 @@ pub struct DrdynvcHandler {
     server_version: u16,
     /// Optional primary AVC decoder plug-in, given away to the first GFX channel created.
     avc_dec: Option<Box<dyn crate::avc::AvcDecoder>>,
-    /// Optional secondary AVC decoder for AVC444 LC=2 chroma-upgrade.
-    avc_dec2: Option<Box<dyn crate::avc::AvcDecoder>>,
     disable_avc444: bool,
 }
 
@@ -61,7 +59,6 @@ impl DrdynvcHandler {
             fragments: HashMap::new(),
             server_version: 1,
             avc_dec: None,
-            avc_dec2: None,
             disable_avc444: false,
         }
     }
@@ -70,11 +67,6 @@ impl DrdynvcHandler {
     /// when the server creates the GFX dynamic virtual channel.
     pub fn set_avc_decoder(&mut self, dec: Option<Box<dyn crate::avc::AvcDecoder>>) {
         self.avc_dec = dec;
-    }
-
-    /// Inject the secondary AVC decoder for AVC444 LC=2 chroma-upgrade.
-    pub fn set_avc_decoder2(&mut self, dec: Option<Box<dyn crate::avc::AvcDecoder>>) {
-        self.avc_dec2 = dec;
     }
 
     pub fn set_disable_avc444(&mut self, disable: bool) {
@@ -160,7 +152,15 @@ impl DrdynvcHandler {
             }
         }
 
-        (bitmaps, nv12_frames, h264_nals, outgoing, audio, force_refresh, reset_size)
+        (
+            bitmaps,
+            nv12_frames,
+            h264_nals,
+            outgoing,
+            audio,
+            force_refresh,
+            reset_size,
+        )
     }
 
     /// Called when a large/full-screen raw Bitmap Update arrives, indicating
@@ -240,12 +240,7 @@ impl DrdynvcHandler {
             // factory pattern (Box<dyn Fn() -> Box<dyn AvcDecoder>>) can be
             // introduced here without changing the public API.
             let avc_dec = self.avc_dec.take();
-            let avc_dec2 = self.avc_dec2.take();
-            let mut gfx = RdpgfxHandler::with_avc_pair_and_options(
-                avc_dec,
-                avc_dec2,
-                self.disable_avc444,
-            );
+            let mut gfx = RdpgfxHandler::with_avc_and_options(avc_dec, self.disable_avc444);
             // Build CAPS_ADVERTISE and wrap it in a DATA PDU
             let caps_pdus = gfx.on_channel_created();
             self.channels.insert(ch_id, DvcChannel::Gfx(gfx));
@@ -353,7 +348,17 @@ impl DrdynvcHandler {
 
         if complete {
             let buf = self.fragments.remove(&ch_id).unwrap().buf;
-            self.dispatch_channel_data(ch_id, &buf, bitmaps, nv12_frames, h264_nals, out, audio, force_refresh, reset_size);
+            self.dispatch_channel_data(
+                ch_id,
+                &buf,
+                bitmaps,
+                nv12_frames,
+                h264_nals,
+                out,
+                audio,
+                force_refresh,
+                reset_size,
+            );
         }
     }
 
