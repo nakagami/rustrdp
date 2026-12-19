@@ -50,6 +50,7 @@ pub struct DrdynvcHandler {
     /// Optional primary AVC decoder plug-in, given away to the first GFX channel created.
     avc_dec: Option<Box<dyn crate::avc::AvcDecoder>>,
     disable_avc444: bool,
+    disable_avc: bool,
 }
 
 impl DrdynvcHandler {
@@ -60,6 +61,7 @@ impl DrdynvcHandler {
             server_version: 1,
             avc_dec: None,
             disable_avc444: false,
+            disable_avc: false,
         }
     }
 
@@ -71,6 +73,10 @@ impl DrdynvcHandler {
 
     pub fn set_disable_avc444(&mut self, disable: bool) {
         self.disable_avc444 = disable;
+    }
+
+    pub fn set_disable_avc(&mut self, disable: bool) {
+        self.disable_avc = disable;
     }
 
     /// Process one DVC PDU.
@@ -240,7 +246,11 @@ impl DrdynvcHandler {
             // factory pattern (Box<dyn Fn() -> Box<dyn AvcDecoder>>) can be
             // introduced here without changing the public API.
             let avc_dec = self.avc_dec.take();
-            let mut gfx = RdpgfxHandler::with_avc_and_options(avc_dec, self.disable_avc444);
+            let mut gfx = RdpgfxHandler::with_avc_and_codec_options(
+                avc_dec,
+                self.disable_avc444,
+                self.disable_avc,
+            );
             // Build CAPS_ADVERTISE and wrap it in a DATA PDU
             let caps_pdus = gfx.on_channel_created();
             self.channels.insert(ch_id, DvcChannel::Gfx(gfx));

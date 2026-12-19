@@ -116,7 +116,7 @@ pub trait AvcDecoder {
     }
 
     /// Returns true when this decoder supports direct NV12 output.
-    /// NV12 output bypasses swscale and surface compositing.
+    /// NV12 output can bypass software pixel conversion and surface compositing.
     fn supports_nv12(&self) -> bool {
         false
     }

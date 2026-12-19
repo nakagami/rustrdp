@@ -120,15 +120,14 @@ pub struct RdpgfxHandler {
     /// Signals to the caller that a force-refresh (suppress→allow) should be sent.
     needs_force_refresh: bool,
     /// FIFO queue of dirty regions, one entry pushed per H.264 packet sent to the
-    /// decoder.  Because FFmpeg's frame-threading pipeline buffers N frames before
-    /// outputting (EAGAIN), we must pair each decoded frame with the dirty regions
-    /// of the *original* packet — not the *current* one.  Pushing before sending
-    /// and popping on each successful decode keeps content and regions in sync.
+    /// decoder. Delayed decoders may buffer frames, so each result must be paired
+    /// with the dirty regions of its original packet rather than the current one.
     pending_avc_regions_queue: VecDeque<Vec<AvcRect>>,
     /// Injected AVC decoder.  `None` when no H.264 support is configured
     /// (e.g. rdp-wasm, CLI tools that don't need video decode).
     avc_dec: Option<Box<dyn crate::avc::AvcDecoder>>,
     disable_avc444: bool,
+    disable_avc: bool,
     /// Cached luma plane from the most recent lc=0/1 AVC444 decode.
     /// Used by the LC=2 chroma-upgrade combine path.
     avc444_y_cache: Option<Avc444YCache>,
@@ -155,10 +154,19 @@ impl RdpgfxHandler {
         avc_dec: Option<Box<dyn crate::avc::AvcDecoder>>,
         disable_avc444: bool,
     ) -> Self {
+        Self::with_avc_and_codec_options(avc_dec, disable_avc444, false)
+    }
+
+    /// Create a handler with explicit AVC capability controls.
+    pub fn with_avc_and_codec_options(
+        avc_dec: Option<Box<dyn crate::avc::AvcDecoder>>,
+        disable_avc444: bool,
+        disable_avc: bool,
+    ) -> Self {
         if avc_dec.is_some() {
             log::debug!("[rdpgfx] AVC decoder configured");
         } else {
-            log::debug!("[rdpgfx] no AVC decoder — H.264 frames will be skipped");
+            log::debug!("[rdpgfx] no AVC decoder — H.264 frames will be emitted as raw NAL events");
         }
         RdpgfxHandler {
             surfaces: HashMap::new(),
@@ -170,6 +178,7 @@ impl RdpgfxHandler {
             pending_avc_regions_queue: VecDeque::new(),
             avc_dec,
             disable_avc444,
+            disable_avc,
             avc444_y_cache: None,
             clear_ctx: ClearCodecContext::new(),
             rfx_dec: RfxDecoder::new(),
@@ -215,7 +224,10 @@ impl RdpgfxHandler {
     /// Called when the DVC channel was just created.
     /// Returns CAPS_ADVERTISE PDU(s) to send.
     pub fn on_channel_created(&mut self) -> Vec<Vec<u8>> {
-        vec![build_caps_advertise_with_options(self.disable_avc444)]
+        vec![build_caps_advertise_with_options(
+            self.disable_avc444,
+            self.disable_avc,
+        )]
     }
 
     /// Called when the server sent a large/full-screen raw Bitmap Update in
@@ -2375,10 +2387,10 @@ fn copy_surface_rect(
 /// Build RDPGFX_CAPS_ADVERTISE_PDU (client→server).
 /// Advertises multiple capability sets so the server can pick the highest it supports.
 pub fn build_caps_advertise() -> Vec<u8> {
-    build_caps_advertise_with_options(false)
+    build_caps_advertise_with_options(false, false)
 }
 
-fn build_caps_advertise_with_options(disable_avc444: bool) -> Vec<u8> {
+fn build_caps_advertise_with_options(disable_avc444: bool, disable_avc: bool) -> Vec<u8> {
     let mut caps = Vec::new();
 
     let push_cap = |caps: &mut Vec<u8>, version: u32, flags: u32| {
@@ -2387,7 +2399,14 @@ fn build_caps_advertise_with_options(disable_avc444: bool) -> Vec<u8> {
         caps.extend_from_slice(&flags.to_le_bytes());
     };
 
-    if disable_avc444 {
+    if disable_avc {
+        caps.extend_from_slice(&1u16.to_le_bytes());
+        push_cap(
+            &mut caps,
+            CAP_VERSION_8,
+            CAP_FLAG_THIN_CLIENT | CAP_FLAG_SMALL_CACHE | CAP_FLAG_AVC_DISABLED,
+        );
+    } else if disable_avc444 {
         caps.extend_from_slice(&2u16.to_le_bytes()); // capsSetCount = 2
         push_cap(&mut caps, CAP_VERSION_8, CAP_FLAG_THIN_CLIENT);
         push_cap(
@@ -2455,7 +2474,7 @@ mod tests {
 
     #[test]
     fn disabling_avc444_advertises_only_avc420_capabilities() {
-        let pdu = build_caps_advertise_with_options(true);
+        let pdu = build_caps_advertise_with_options(true, false);
         assert_eq!(advertised_versions(&pdu), [CAP_VERSION_8, CAP_VERSION_81]);
         assert_eq!(
             u32::from_le_bytes([pdu[30], pdu[31], pdu[32], pdu[33]]),
@@ -2468,6 +2487,16 @@ mod tests {
         let versions = advertised_versions(&build_caps_advertise());
         assert_eq!(versions.len(), 11);
         assert_eq!(versions.last(), Some(&CAP_VERSION_107));
+    }
+
+    #[test]
+    fn disabling_avc_advertises_only_non_avc_capabilities() {
+        let pdu = build_caps_advertise_with_options(false, true);
+        assert_eq!(advertised_versions(&pdu), [CAP_VERSION_8]);
+        assert_eq!(
+            u32::from_le_bytes([pdu[18], pdu[19], pdu[20], pdu[21]]),
+            CAP_FLAG_THIN_CLIENT | CAP_FLAG_SMALL_CACHE | CAP_FLAG_AVC_DISABLED
+        );
     }
 }
 

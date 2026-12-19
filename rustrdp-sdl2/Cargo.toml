@@ -13,7 +13,7 @@ path = "src/main.rs"
 [dependencies]
 rustrdp-core = { path = "../rustrdp-core", version = "0.1.0" }
 socket2 = { version = "0.5", features = ["all"] }
-ffmpeg-next = "8"
+ffmpeg-next = { version = "8", optional = true }
 tokio = { version = "1", features = ["full"] }
 sdl2 = { version = "0.35", features = ["ttf", "unsafe_textures"] }
 clap = { version = "4", features = ["derive"] }
@@ -26,3 +26,7 @@ tokio-rustls = "0.26"
 
 [build-dependencies]
 pkg-config = "0.3"
+
+[features]
+default = []
+h264 = ["dep:ffmpeg-next"]

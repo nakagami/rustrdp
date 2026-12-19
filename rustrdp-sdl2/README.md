@@ -11,26 +11,33 @@ A minimal RDP (Remote Desktop Protocol) client built in Rust using SDL2 for UI r
 
 ## Requirements
 
-SDL2 and FFmpeg must be installed on your system.
+SDL2 must be installed. FFmpeg is only required when H.264 decoding is enabled
+with the optional `h264` Cargo feature.
 
 ### macOS
 ```bash
-brew install sdl2 sdl2_ttf ffmpeg
+brew install sdl2 sdl2_ttf
 ```
 
 ### Linux (Ubuntu/Debian)
 ```bash
-sudo apt-get install libsdl2-dev libsdl2-ttf-dev \
-    libavcodec-dev libavformat-dev libavutil-dev libswscale-dev
+sudo apt-get install libsdl2-dev libsdl2-ttf-dev
+```
+
+For `--features h264`, also install:
+
+```bash
+sudo apt-get install libavcodec-dev libavformat-dev libavutil-dev libswscale-dev
 ```
 
 ### Linux (Fedora/RHEL)
 ```bash
-sudo dnf install SDL2-devel SDL2_ttf-devel ffmpeg-devel
+sudo dnf install SDL2-devel SDL2_ttf-devel
 ```
 
 ### Windows
-Download SDL2 from [SDL2 releases](https://github.com/libsdl-org/SDL/releases) and FFmpeg from [ffmpeg.org](https://ffmpeg.org/download.html)
+Download SDL2 from [SDL2 releases](https://github.com/libsdl-org/SDL/releases).
+For H.264 support, also download FFmpeg from [ffmpeg.org](https://ffmpeg.org/download.html).
 
 ## Configuration
 
@@ -57,11 +64,19 @@ export RDP_WINDOW_SIZE=1280x800
 cargo run -p rustrdp-sdl2
 ```
 
+To enable H.264/AVC decoding, install the FFmpeg development libraries and run:
+
+```bash
+cargo run -p rustrdp-sdl2 --features h264
+```
+
 ## Building
 
 ```bash
 cargo build -p rustrdp-sdl2 --release
 ```
+
+Add `--features h264` to this command when building with H.264 support.
 
 The binary will be available at `target/release/rustrdp-sdl2`.
 

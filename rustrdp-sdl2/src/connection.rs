@@ -1,11 +1,11 @@
 use async_trait::async_trait;
-use rustrdp_core::client::RdpSession;
-use rustrdp_core::error::RdpError;
-use rustrdp_core::protocol::Transport;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::ClientConfig;
 use rustls::{DigitallySignedStruct, SignatureScheme};
+use rustrdp_core::client::RdpSession;
+use rustrdp_core::error::RdpError;
+use rustrdp_core::protocol::Transport;
 use socket2::{Socket, TcpKeepalive};
 use std::error::Error;
 use std::net::IpAddr;
@@ -292,7 +292,13 @@ impl RdpConnection {
             read_buf: Vec::new(),
         };
 
-        let session = RdpSession::login_with_options(
+        #[cfg(feature = "h264")]
+        let avc_factory: Option<&dyn Fn() -> Option<Box<dyn rustrdp_core::AvcDecoder>>> =
+            Some(&crate::h264::H264Decoder::new_boxed);
+        #[cfg(not(feature = "h264"))]
+        let avc_factory: Option<&dyn Fn() -> Option<Box<dyn rustrdp_core::AvcDecoder>>> = None;
+
+        let session = RdpSession::login_with_graphics_options(
             transport,
             &config.domain,
             &config.username,
@@ -300,8 +306,9 @@ impl RdpConnection {
             config.width,
             config.height,
             0x0409,
-            Some(&crate::h264::H264Decoder::new_boxed),
+            avc_factory,
             config.disable_avc444,
+            !cfg!(feature = "h264"),
         )
         .await?;
 

@@ -49,3 +49,6 @@ See [rustrdp-sdl2/README.md](rustrdp-sdl2/README.md) for installation and usage.
 ```sh
 cargo install rustrdp-sdl2
 ```
+
+The desktop client builds without FFmpeg by default. Install with
+`--features h264` to enable FFmpeg-backed H.264/AVC decoding.

@@ -114,8 +114,9 @@ impl<T: Transport> RdpSession<T> {
     /// Pass `avc_factory` to enable H.264/AVC video decode. The factory is
     /// called once; AVC420/AVC444 substreams share that decoder so its reference
     /// state stays synchronized with the server encoder.
-    /// Return `None` from the factory to disable H.264.
-    /// Use `None` for the factory itself in environments without H.264 support (WASM, CLI).
+    /// Return `None` from the factory to emit raw H.264 NAL events instead.
+    /// Use `None` for the factory itself in frontends that consume those events,
+    /// such as WASM with WebCodecs.
     pub async fn login(
         transport: T,
         domain: &str,
@@ -143,7 +144,8 @@ impl<T: Transport> RdpSession<T> {
     /// Perform full RDP login with optional graphics codec capability overrides.
     ///
     /// When `disable_avc444` is true, only AVC420-capable graphics capabilities
-    /// are advertised to the server.
+    /// are advertised to the server. AVC remains available through raw NAL
+    /// events when no decoder factory is supplied.
     pub async fn login_with_options(
         transport: T,
         domain: &str,
@@ -154,6 +156,38 @@ impl<T: Transport> RdpSession<T> {
         kbd_layout: u32,
         avc_factory: Option<&dyn Fn() -> Option<Box<dyn crate::avc::AvcDecoder>>>,
         disable_avc444: bool,
+    ) -> Result<Self, RdpError> {
+        Self::login_with_graphics_options(
+            transport,
+            domain,
+            user,
+            password,
+            width,
+            height,
+            kbd_layout,
+            avc_factory,
+            disable_avc444,
+            false,
+        )
+        .await
+    }
+
+    /// Perform full RDP login with explicit AVC capability controls.
+    ///
+    /// Set `disable_avc` for frontends that neither decode H.264 nor consume
+    /// raw H.264 NAL events. The server is then asked to reject the RDPGFX
+    /// video path and fall back to legacy bitmap updates.
+    pub async fn login_with_graphics_options(
+        transport: T,
+        domain: &str,
+        user: &str,
+        password: &str,
+        width: u16,
+        height: u16,
+        kbd_layout: u32,
+        avc_factory: Option<&dyn Fn() -> Option<Box<dyn crate::avc::AvcDecoder>>>,
+        disable_avc444: bool,
+        disable_avc: bool,
     ) -> Result<Self, RdpError> {
         // Step 1: X.224 connection negotiation
         let tpkt = Tpkt::new(transport);
@@ -300,6 +334,7 @@ impl<T: Transport> RdpSession<T> {
             drdynvc_handler: {
                 let mut h = DrdynvcHandler::new();
                 h.set_disable_avc444(disable_avc444);
+                h.set_disable_avc(disable_avc);
                 if let Some(factory) = avc_factory {
                     h.set_avc_decoder(factory());
                 }

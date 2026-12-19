@@ -35,6 +35,4 @@ fn main() {
     // Use pkg-config on all platforms (Linux, macOS, etc.)
     pkg_config::probe_library("sdl2").ok();
     pkg_config::probe_library("SDL2_ttf").ok();
-    // H.264 decode is handled by `ffmpeg-next`, which links against the system
-    // FFmpeg libraries discovered by pkg-config / the toolchain defaults.
 }
